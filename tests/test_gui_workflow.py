@@ -343,6 +343,10 @@ def test_reopen_finds_moved_pdf(win, paper, tmp_path):
     win.save_project_as(proj_dir / "p.figlift")
     win.editor.mark_saved()
     moved = proj_dir / "renamed paper.pdf"
+    # Windows can't move a file another program has open, so let go of the PDF first (as after a restart)
+    win.view.set_document(None)
+    win.doc.close()
+    win.doc = None
     shutil.move(str(path), moved)
     win.settings.recent_pdfs = []
     assert win.open_project(proj_dir / "p.figlift")
