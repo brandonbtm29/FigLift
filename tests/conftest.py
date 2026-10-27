@@ -1,6 +1,7 @@
 """Keep tests away from real settings, logs and the network."""
 
 import os
+import sys
 
 import pytest
 
@@ -22,3 +23,22 @@ def qapp():
 
     app = QApplication.instance() or QApplication([])
     yield app
+
+
+_exit_status = {"code": None}
+
+
+def pytest_sessionfinish(session, exitstatus):
+    _exit_status["code"] = int(exitstatus)
+
+
+def pytest_unconfigure(config):
+    """End the test process right after pytest has reported, skipping interpreter clean-up.
+
+    PySide6 on Python 3.11 can abort while Python tears down Qt objects at exit ("bool_dealloc"),
+    turning a fully green run into exit code 134 on CI. Nothing is left to do at that point.
+    """
+    if _exit_status["code"] is not None and sys.modules.get("PySide6.QtWidgets") is not None:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(_exit_status["code"])
