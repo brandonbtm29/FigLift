@@ -37,8 +37,10 @@ def pytest_unconfigure(config):
 
     PySide6 on Python 3.11 can abort while Python tears down Qt objects at exit ("bool_dealloc"),
     turning a fully green run into exit code 134 on CI. Nothing is left to do at that point.
+    Linux only: on Windows, exiting this way while Qt is loaded crashes instead (access violation).
     """
-    if _exit_status["code"] is not None and sys.modules.get("PySide6.QtWidgets") is not None:
+    if (sys.platform.startswith("linux") and _exit_status["code"] is not None
+            and sys.modules.get("PySide6.QtWidgets") is not None):
         sys.stdout.flush()
         sys.stderr.flush()
         os._exit(_exit_status["code"])
