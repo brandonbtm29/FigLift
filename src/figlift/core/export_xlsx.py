@@ -1,0 +1,321 @@
+"""Excel and CSV export of digitized data, with provenance.
+
+The workbook has one sheet per calibrated figure (its data in two columns per series plus a native
+Excel scatter chart of it) and a "Metadata" sheet recording where every number came from: the PDF and
+its DOI and fingerprint, the page and box of each figure, the calibration points, the method and an
+estimate of the resolution. Values are stored at full precision; only the display is rounded.
+"""
+
+from __future__ import annotations
+
+import csv
+import math
+import re
+from datetime import datetime
+from pathlib import Path
+
+from openpyxl import Workbook
+from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
+from openpyxl.chart import Reference, ScatterChart
+from openpyxl.chart import Series as ChartSeries
+from openpyxl.styles import Alignment, Font
+from openpyxl.utils import get_column_letter
+
+from .. import __version__
+from .calibration import LOG
+from .model import Figure, Project, Series
+
+DASH = " – "  # between series name and axis header in column headers
+HEADER_ROW = 3  # row 1: title, row 2: blank, row 3: column headers, data from row 4
+METADATA = "Metadata"
+CAPTION_CHARS = 200
+_BAD_SHEET_CHARS = re.compile(r"[\[\]:*?/\\]")
+# our marker names -> Excel (DrawingML) marker symbols
+MARKER_SYMBOLS = {"circle": "circle", "square": "square", "triangle": "triangle", "diamond": "diamond",
+                  "x": "x", "plus": "plus"}
+
+
+# ---------------------------------------------------------------------------------------------- helpers
+def sheet_name(figure: Figure, index: int, taken: set[str]) -> str:
+    """An Excel-safe, unique sheet name for `figure` (its label, else "Figure N" with N = index + 1).
+
+    Excel forbids ``[ ] : * ? / \\`` in sheet names, limits them to 31 characters and treats names that
+    differ only in upper/lower case as the same. The chosen name is added to `taken`.
+    """
+    base = " ".join(_BAD_SHEET_CHARS.sub(" ", figure.label or "").split()).strip("'")
+    base = base or f"Figure {index + 1}"
+    if base.casefold() == "history":  # reserved by Excel
+        base += " 1"
+    used = {t.casefold() for t in taken}
+    name, n = base[:31].rstrip(" '"), 1  # cutting may leave an apostrophe at the end: Excel refuses that
+    while name.casefold() in used:
+        n += 1
+        suffix = f" ({n})"
+        name = base[:31 - len(suffix)].rstrip() + suffix
+    taken.add(name)
+    return name
+
+
+def _clean(text) -> str:
+    """Text safe for an Excel cell (no control characters)."""
+    return ILLEGAL_CHARACTERS_RE.sub("", str(text))
+
+
+def _put(ws, row: int, col: int, value):
+    """Write a value; text is written as text even if it starts with "=" (never as a formula)."""
+    cell = ws.cell(row=row, column=col)
+    if isinstance(value, str):
+        cell.value = _clean(value)
+        cell.data_type = "s"
+    else:
+        cell.value = value
+    return cell
+
+
+def _snippet(text: str, n: int = CAPTION_CHARS) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= n else text[:n - 1].rstrip() + "…"
+
+
+def _headers(figure: Figure, series: Series) -> tuple[str, str]:
+    return (f"{series.name}{DASH}{figure.axis_header('x')}", f"{series.name}{DASH}{figure.axis_header('y')}")
+
+
+def _number_format(values: list[float]) -> str:
+    """About 6 significant digits for the largest value of a column; scientific for extreme ranges."""
+    mags = [abs(v) for v in values if v]
+    if not mags:
+        return "General"
+    big, small = max(mags), min(mags)
+    if big >= 1e6 or big < 1e-3 or big / small > 1e5:
+        return "0.00000E+00"
+    decimals = max(0, 5 - math.floor(math.log10(big)))
+    return "0." + "0" * decimals if decimals else "0"
+
+
+def _axis_limits(values: list[float], log: bool) -> tuple[float, float, float | None]:
+    """Axis (min, max, tick step) around the data.
+
+    Log axes: whole decades bounding the data (Excel picks the ticks). Linear axes: at least 2 % padding,
+    rounded outward to a round tick step (1, 2 or 5 x 10^n), so the tick labels are round numbers and the
+    padding usually ends up around 5 %.
+    """
+    lo, hi = min(values), max(values)
+    if log:
+        lo_e, hi_e = math.floor(math.log10(lo)), math.ceil(math.log10(hi))
+        if hi_e == lo_e:
+            hi_e += 1
+        return 10.0 ** lo_e, 10.0 ** hi_e, None
+    span = hi - lo or abs(hi) or 1.0
+    plo, phi = lo - 0.02 * span, hi + 0.02 * span
+    rough = span / 6
+    mag = 10.0 ** math.floor(math.log10(rough))
+    step = next(m * mag for m in (1, 2, 5, 10) if m * mag >= rough * (1 - 1e-9))
+    plo, phi = math.floor(plo / step + 1e-9) * step, math.ceil(phi / step - 1e-9) * step
+    if lo >= 0 > plo:  # don't push all-positive data below zero just for padding
+        plo = 0.0
+    if hi <= 0 < phi:
+        phi = 0.0
+    return plo, phi, step
+
+
+def _resolution_text(figure: Figure) -> str:
+    """Per-figure error estimate: how much one point (1/72 in) on the page changes x and y."""
+    rx, ry = figure.calibration.resolution()
+    parts = []
+    for axis, r, scale, unit in (("x", rx, figure.calibration.x_scale, figure.x_unit),
+                                 ("y", ry, figure.calibration.y_scale, figure.y_unit)):
+        if scale == LOG:
+            parts.append(f"{axis}: {r * 100:.3g} % per pt (log axis, relative)")
+        else:
+            parts.append(f"{axis}: {r:.3g}{(' ' + unit.strip()) if unit.strip() else ''} per pt")
+    return "; ".join(parts)
+
+
+def _doi_url(doi: str) -> str:
+    doi = re.sub(r"^(https?://(dx\.)?doi\.org/|doi:\s*)", "", doi.strip(), flags=re.I)
+    return f"https://doi.org/{doi}" if doi else ""
+
+
+def _cal_point_text(p) -> str:
+    return f"page ({p.x:.2f}, {p.y:.2f}) pt = {p.value:.10g}" if p else ""
+
+
+# ---------------------------------------------------------------------------------------------- sheets
+def _write_figure_sheet(ws, figure: Figure) -> None:
+    title = figure.label or ws.title
+    if figure.caption.strip():
+        title += f" — {_snippet(figure.caption)}"
+    _put(ws, 1, 1, title).font = Font(bold=True, size=12)
+
+    columns: list[tuple[Series, list[tuple[float, float]], int]] = []
+    for i, s in enumerate(figure.series):
+        col = 2 * i + 1
+        data = figure.data(s)
+        columns.append((s, data, col))
+        for k, header in enumerate(_headers(figure, s)):
+            c = _put(ws, HEADER_ROW, col + k, header)
+            c.font = Font(bold=True)
+            c.alignment = Alignment(wrap_text=True, vertical="bottom")
+            values = [xy[k] for xy in data]
+            fmt = _number_format(values)
+            for r, v in enumerate(values, start=HEADER_ROW + 1):
+                ws.cell(row=r, column=col + k, value=float(v)).number_format = fmt
+            ws.column_dimensions[get_column_letter(col + k)].width = min(max(len(header) * 0.9 + 2, 12), 32)
+    ws.freeze_panes = ws.cell(row=HEADER_ROW + 1, column=1)
+
+    plotted = [(s, data, col) for s, data, col in columns if data]
+    if not plotted:
+        return
+    chart = ScatterChart()
+    chart.title = _clean(figure.label or ws.title)
+    chart.style = 13
+    chart.height, chart.width = 11, 17  # cm
+    for s, data, col in plotted:
+        first, last = HEADER_ROW + 1, HEADER_ROW + len(data)
+        xs = Reference(ws, min_col=col, min_row=first, max_row=last)
+        ys = Reference(ws, min_col=col + 1, min_row=first, max_row=last)
+        cs = ChartSeries(ys, xs, title=_clean(s.name))
+        color = s.color.lstrip("#").upper() or "000000"
+        cs.marker.symbol = MARKER_SYMBOLS.get(s.marker, "circle")
+        cs.marker.size = 7
+        cs.marker.graphicalProperties.solidFill = color
+        cs.marker.graphicalProperties.line.solidFill = color
+        cs.graphicalProperties.line.noFill = True  # markers only: these are digitized points
+        cs.smooth = False
+        chart.series.append(cs)
+
+    cal = figure.calibration
+    chart.x_axis.axPos, chart.x_axis.majorGridlines = "b", None
+    for axis, scale, k in ((chart.x_axis, cal.x_scale, 0), (chart.y_axis, cal.y_scale, 1)):
+        values = [xy[k] for _, data, _ in plotted for xy in data]
+        axis.title = _clean(figure.axis_header("xy"[k]))
+        axis.delete = False  # recent Excel hides axes unless this is explicit
+        axis.crosses = "min"  # axes along the bottom/left edges, as in a paper figure
+        axis.majorTickMark = "out"
+        axis.number_format = "General"
+        if scale == LOG:
+            axis.scaling.logBase = 10
+        axis.scaling.min, axis.scaling.max, axis.majorUnit = _axis_limits(values, scale == LOG)
+    ws.add_chart(chart, f"{get_column_letter(2 * len(figure.series) + 2)}{HEADER_ROW}")
+
+
+def _write_metadata(ws, project: Project, rows: list[tuple[Figure, str, str]]) -> None:
+    """`rows`: (figure, sheet name or "", status) for every figure considered for export."""
+    _put(ws, 1, 1, "FigLift export").font = Font(bold=True, size=14)
+    _put(ws, 2, 1, "Page coordinates are PDF points (1/72 inch) measured from the top-left corner of the page, "
+                   "y increasing downward. Page numbers start at 1. Data values are computed from these "
+                   "positions and each figure's calibration.").font = Font(italic=True)
+    pdf = Path(project.pdf_path) if project.pdf_path else None
+    info = [("FigLift version", __version__),
+            ("Export date", datetime.now().astimezone().isoformat(timespec="seconds")),
+            ("PDF file", pdf.name if pdf else ""),
+            ("PDF path", str(pdf) if pdf else ""),
+            ("DOI", project.doi),
+            ("PDF title", project.title),
+            ("PDF SHA-256", project.pdf_sha256),
+            ("Project notes", project.notes)]
+    r = 4
+    for key, value in info:
+        _put(ws, r, 1, key).font = Font(bold=True)
+        cell = _put(ws, r, 2, value)
+        if key == "DOI" and value:
+            cell.hyperlink = _doi_url(value)
+            cell.style = "Hyperlink"
+        r += 1
+
+    header = ["Sheet", "Label", "Page", "Box x0, y0, x1, y1 (pt)", "Caption", "X axis", "Y axis", "X scale",
+              "Y scale", "X1 (page x, y → value)", "X2", "Y1", "Y2", "Method", "Points per series",
+              "Resolution (change per 1 pt on the page; data units on linear axes, % on log axes)",
+              "Figure notes", "Status"]
+    r += 1
+    for c, h in enumerate(header, start=1):
+        cell = _put(ws, r, c, h)
+        cell.font = Font(bold=True)
+        cell.alignment = Alignment(wrap_text=True, vertical="bottom")
+    for fig, name, status in rows:
+        r += 1
+        cal = fig.calibration
+        box = ", ".join(f"{v:.2f}" for v in fig.rect.normalized().to_list())
+        methods = ", ".join(sorted({s.method for s in fig.series})) or ""
+        counts = "; ".join(f"{s.name}: {len(s.points)}" for s in fig.series)
+        values = [name, fig.label, fig.page + 1, box, _snippet(fig.caption, 500), fig.axis_header("x"),
+                  fig.axis_header("y"), cal.x_scale, cal.y_scale, *(_cal_point_text(p) for p in
+                  (cal.x1, cal.x2, cal.y1, cal.y2)), methods, counts,
+                  "" if cal.problem() else _resolution_text(fig), fig.notes, status]
+        for c, v in enumerate(values, start=1):
+            _put(ws, r, c, v)
+    widths = [18, 12, 6, 24, 48, 18, 18, 8, 8, 30, 30, 30, 30, 10, 22, 40, 24, 30]
+    for c, w in enumerate(widths, start=1):
+        ws.column_dimensions[get_column_letter(c)].width = w
+
+
+# ---------------------------------------------------------------------------------------------- public
+def export_xlsx(project: Project, path: str | Path, figures: list[Figure] | None = None) -> Path:
+    """Write an Excel workbook with the data of `figures` (default: all figures of the project).
+
+    Figures that aren't calibrated yet are skipped and listed on the Metadata sheet with the reason.
+    """
+    path = Path(path).expanduser()
+    if path.suffix.lower() != ".xlsx":
+        path = path.with_name(path.name + ".xlsx")
+    figures = list(project.figures if figures is None else figures)
+    wb = Workbook()
+    wb.remove(wb.active)
+    taken = {METADATA}
+    rows: list[tuple[Figure, str, str]] = []
+    for i, fig in enumerate(figures):
+        index = next((k for k, f in enumerate(project.figures) if f is fig), i)
+        problem = fig.calibration.problem()
+        if problem:
+            rows.append((fig, "", f"skipped: {problem}"))
+            continue
+        name = sheet_name(fig, index, taken)
+        _write_figure_sheet(wb.create_sheet(name), fig)
+        rows.append((fig, name, "exported"))
+    _write_metadata(wb.create_sheet(METADATA), project, rows)
+    wb.active = 0
+    wb.properties.creator = "FigLift"
+    source = project.title or (Path(project.pdf_path).name if project.pdf_path else "")
+    wb.properties.title = f"FigLift export{DASH}{source}" if source else "FigLift export"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    wb.save(path)
+    return path
+
+
+def export_csv(project: Project, figure: Figure, path: str | Path) -> Path:
+    """Write one figure's data as CSV: "# key: value" provenance lines, a header row, then the data.
+
+    Columns are the same as on the Excel sheet (x and y per series; shorter series leave blanks). The file
+    is UTF-8 with a byte-order mark so Excel shows the units correctly; read it in Python with
+    ``encoding="utf-8-sig"`` and ``comment="#"`` (pandas) or ``comments="#"`` (numpy).
+    """
+    problem = figure.calibration.problem()
+    if problem:
+        raise ValueError(f"This figure isn't calibrated yet: {problem}")
+    path = Path(path).expanduser()
+    cal = figure.calibration
+    meta = [("FigLift", f"{__version__}, exported {datetime.now().astimezone().isoformat(timespec='seconds')}"),
+            ("source", project.pdf_path), ("doi", project.doi), ("title", project.title),
+            ("figure", figure.label), ("page", figure.page + 1),
+            ("box (pt from top-left)", ", ".join(f"{v:.2f}" for v in figure.rect.normalized().to_list())),
+            ("scales", f"x {cal.x_scale}, y {cal.y_scale}"),
+            *((f"calibration {n}", _cal_point_text(p)) for n, p in
+              (("X1", cal.x1), ("X2", cal.x2), ("Y1", cal.y1), ("Y2", cal.y2))),
+            ("resolution", _resolution_text(figure))]
+    header, columns = [], []
+    for s in figure.series:
+        header += _headers(figure, s)
+        data = figure.data(s)
+        columns += [[xy[0] for xy in data], [xy[1] for xy in data]]
+    n = max((len(c) for c in columns), default=0)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8-sig", newline="") as f:
+        for key, value in meta:
+            if value not in ("", None):
+                f.write(f"# {key}: {' '.join(str(value).split())}\n")
+        w = csv.writer(f)
+        w.writerow(header)
+        for r in range(n):
+            w.writerow([repr(c[r]) if r < len(c) else "" for c in columns])
+    return path

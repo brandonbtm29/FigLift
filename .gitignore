@@ -1,0 +1,25 @@
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+
+# Settings live in SyncThing (or the per-user config folder), never in the repo
+settings_location.json
+settings.json
+window.ini
+
+# Papers, projects and exports are personal data: keep them out of this repo
+*.pdf
+*.figlift
+*.xlsx
+*.csv
+!tests/**/*.csv
+
+# Scratch work and Claude personal files
+scratch/
+CLAUDE.local.md
+.claude/settings.local.json

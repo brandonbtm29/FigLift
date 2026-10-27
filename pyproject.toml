@@ -1,0 +1,76 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "figlift"
+dynamic = ["version"]
+description = "Lift data out of figures in research PDFs: draw a box around a plot, calibrate the axes, and export a labeled Excel workbook. Runs entirely on your computer."
+readme = "README.md"
+requires-python = ">=3.11"
+authors = [{ name = "Brandon T. McReynolds" }]
+license = "AGPL-3.0-or-later"
+license-files = ["LICENSE"]
+keywords = ["plot-digitizer", "data-extraction", "pdf", "figures", "webplotdigitizer", "research", "pyside6"]
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Intended Audience :: Science/Research",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering",
+]
+dependencies = [
+    "numpy>=1.26",
+    "pymupdf>=1.24",
+    "openpyxl>=3.1",
+    "platformdirs>=4.2",
+    "PySide6-Essentials>=6.8",
+]
+
+[project.optional-dependencies]
+bench = ["matplotlib>=3.8"]          # synthetic test figures (Phase 0 benchmark)
+dev = ["pytest>=8", "ruff>=0.6", "matplotlib>=3.8", "pillow>=10"]
+
+[project.urls]
+Homepage = "https://github.com/brandonbtm29/FigLift"
+Issues = "https://github.com/brandonbtm29/FigLift/issues"
+Changelog = "https://github.com/brandonbtm29/FigLift/blob/main/CHANGELOG.md"
+
+[project.scripts]
+figlift-cli = "figlift.cli:main"
+
+[project.gui-scripts]
+figlift = "figlift.gui.app:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "figlift.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"figlift.gui" = ["resources/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+extend-exclude = ["scratch"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "S"]
+ignore = [
+    "E501",  # long lines: wrap them when touching that code
+    "B905",  # zip() without strict=: lengths are checked where it matters
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S101", "S603", "S607"]
+"src/figlift/updater.py" = ["S603", "S607"]    # runs git and pip with fixed arguments
+"src/figlift/shortcuts.py" = ["S603", "S607"]  # runs powershell with fixed arguments
+"src/figlift/bench/*" = ["S311"]               # random numbers for synthetic figures, not crypto

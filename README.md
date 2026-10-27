@@ -1,0 +1,66 @@
+# FigLift
+
+**Lift data out of figures in research PDFs.** Open a paper, draw a box around a plot, calibrate its axes,
+click the data, and export an Excel workbook with real column names, a native Excel chart and a
+metadata sheet that records exactly where every number came from.
+
+Everything runs on your computer: no server, no account, no upload.
+
+> Status: **v0.1.0, Phase 1 (manual digitizing)**. Automatic extraction from vector PDFs and images is
+> next (see [docs/ROADMAP.md](docs/ROADMAP.md)).
+
+## What it does today
+
+- Opens any PDF and renders pages sharply at any zoom (PyMuPDF).
+- **Draw figure box:** box a figure or panel; the caption is read from the PDF and a label ("Fig. 3")
+  is suggested.
+- **Calibrate:** click two labeled ticks on each axis and type their values (the tick number printed in
+  the PDF is pre-filled when the figure is vector). Linear or log axes; slightly rotated scans work too.
+  Accepts `1E+8`, `10^3`, `0,1` and `−5`.
+- **Add points:** click data points into one or more series (name, colour and marker per series), with a
+  magnifier loupe, drag to move, arrow keys to nudge, full undo/redo.
+- **Check:** points and the calibrated axes are drawn over the original figure; a live table shows the
+  values.
+- **Export:** an `.xlsx` with one sheet per figure (data + native scatter chart, log axes kept), and a
+  *Metadata* sheet: PDF, DOI link, page, box, calibration points, scales, method and an error estimate.
+  CSV export for a single figure.
+- **Projects:** save your work as a `.figlift` file and pick it up later; a moved PDF is found again by its
+  fingerprint.
+- **Update** button: checks GitHub for a newer version and updates in place.
+
+## Install and run
+
+You need Python 3.11+ and git.
+
+```
+git clone https://github.com/brandonbtm29/FigLift.git
+```
+
+- **Windows:** double-click `FigLift.bat`. The first start sets up a private environment (`.venv`) and
+  makes a Desktop + Start-menu shortcut that starts FigLift without a console window.
+- **macOS / Linux:** double-click (or run) `FigLift.command`. It makes `~/Applications/FigLift.app`.
+
+Developers: `python -m venv .venv`, then `pip install -e ".[dev]"`, `pytest`, `ruff check .`.
+
+## Where things are saved
+
+| What | Where |
+|---|---|
+| Settings | `settings.json` in the settings folder (Settings dialog). A gitignored `settings_location.json` in the repo can point it at a synced folder, e.g. `~/SyncThing/FigLift/Settings`. |
+| Projects (`.figlift`) | Your projects folder (default `Documents/FigLift/Projects`) |
+| Exports (`.xlsx`, `.csv`) | Your exports folder (default `Documents/FigLift/Exports`) |
+| Error log | `%LOCALAPPDATA%\FigLift\logs` (Windows), `~/Library/Logs/FigLift` (macOS) |
+
+PDFs, projects and exports are never committed to this repo.
+
+## Benchmark
+
+`figlift-cli bench generate OUT` writes synthetic figures with known values (each as a vector PDF and an
+image-only PDF); `figlift-cli bench score OUT` scores a simulated user clicking with 0.1 pt of noise
+against the Phase 1 target (error under 0.5 % of the axis range). CI runs it on every push.
+
+## License
+
+FigLift is free software under the [GNU Affero General Public License v3.0 or later](LICENSE): you can use,
+share and change it; if you share a changed version, share its source too. It uses PyMuPDF (AGPL) and
+PySide6 (LGPL).

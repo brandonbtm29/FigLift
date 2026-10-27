@@ -1,0 +1,38 @@
+# FigLift (code)
+
+Private repo `brandonbtm29/FigLift` (AGPL-3.0-or-later, decided 27 Oct 2026 because PyMuPDF is AGPL):
+a local PySide6 app that lifts data out of figures in research PDFs into labeled Excel workbooks.
+Start with `docs/ARCHITECTURE.md` (how) and `docs/ROADMAP.md` (what's next).
+
+## Layout rule (same as Brandon's other repos)
+- **Code** lives here: `GitHub Projects/FigLift` (Windows `C:\Users\Brand\GitHub Projects\FigLift`).
+  Syncs between machines through GitHub only.
+- **Settings** live in `~/SyncThing/FigLift/Settings/settings.json`. A gitignored
+  `settings_location.json` in the repo root points there (Settings dialog > Settings folder).
+- **Projects, exports, benchmark data** go to `~/SyncThing/FigLift/Projects`, `Exports`, `Benchmark`.
+  Never commit PDFs, `.figlift` projects, exports or settings. No publisher PDFs in tests.
+
+## Run / test
+```powershell
+.venv\Scripts\Activate.ps1      # FigLift.bat creates .venv on first start (Python 3.12 preferred)
+pytest                           # GUI tests run headless (QT_QPA_PLATFORM=offscreen, set in conftest)
+ruff check .
+figlift                          # the app (or FigLift.bat / the Desktop shortcut)
+figlift-cli bench generate scratch\bench; figlift-cli bench score scratch\bench
+```
+- `tests/conftest.py` points settings at a temp folder (`FIGLIFT_SETTINGS_DIR`) and disables the update
+  check (`FIGLIFT_NO_UPDATE_CHECK`), so tests never touch Brandon's settings or the network.
+
+## Conventions
+- Python >= 3.11; PySide6 (not PyQt6). Core (`core/`, `pdf/`, `bench/`) has no Qt imports.
+- Every stored position is in PDF page points, origin top-left; values are computed from calibration,
+  never stored. Numbers come from geometry, never from AI (AI only names things, Phase 3).
+- Brandon wants an **Update** button and a launcher that hides the console in every app.
+- Commits are SSH-signed (configured globally). Don't disable signing.
+- Don't start the GUI in the background without saying so. Keep scratch scripts in `scratch/` (gitignored).
+
+## Versions and releases
+- Semantic versioning as in CHANGELOG.md. The version lives only in `src/figlift/__init__.py`.
+- For every change Brandon will use: bump `__version__`, add a dated CHANGELOG entry (written for Brandon),
+  commit, tag `vX.Y.Z` on `main`, `git push origin main --tags`. The Update button only sees pushed tags
+  and fast-forwards `main`: never move a pushed tag or force-push `main`.
