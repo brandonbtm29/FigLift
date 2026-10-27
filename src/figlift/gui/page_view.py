@@ -16,10 +16,18 @@ that, the visible area (plus a margin) is re-rendered at the zoom's own scale, c
 Modes
 -----
 Each mode is a small *tool* object (``SelectTool``, ``BoxTool``, ``CalibrateTool``, ``PointsTool``,
-``DeleteTool``) that turns mouse presses into edits. All edits go through the shared ``Editor`` (undo
+``TraceTool``, ``DeleteTool``) that turns mouse presses into edits (``TraceTool`` only reports the click:
+the Auto tab runs the tracer and shows the result). All edits go through the shared ``Editor`` (undo
 stack + signals). Public methods such as :meth:`PageView.add_figure_box`,
 :meth:`PageView.place_calibration_point` and :meth:`PageView.add_point` are what the tools call, and
 what tests and future automatic extractors (Phase 2) can call too.
+
+Preview
+-------
+Results of automatic extraction that the user hasn't accepted yet (series *candidates* and a proposed
+calibration) are drawn by :meth:`PageView.set_preview` as a translucent, dashed overlay. They are not part
+of the project and can't be clicked. Points with ``filled=True`` (bridged across a crossing, not read from
+the figure) are drawn hollow.
 """
 
 from __future__ import annotations
@@ -74,12 +82,14 @@ class Mode:
     CALIBRATE = "calibrate"
     POINTS = "points"
     DELETE = "delete"
-    ALL = (SELECT, BOX, CALIBRATE, POINTS, DELETE)
+    TRACE = "trace"
+    ALL = (SELECT, BOX, CALIBRATE, POINTS, TRACE, DELETE)
 
 
 CAL_COLORS = {"x1": "#C2185B", "x2": "#C2185B", "y1": "#6A1B9A", "y2": "#6A1B9A"}
 BOX_COLOR = QColor("#5B6B7F")
 BOX_SELECTED = QColor("#1565C0")
+FILLED_TIP = "Filled in across a crossing — not read from the figure"
 CAPTION_LABEL_RE = re.compile(r"^\s*(?:fig\.?|figure)\s*(\d+[a-z]?)", re.I)
 
 
@@ -171,6 +181,13 @@ class MarkerItem(QGraphicsItem):
         self.setPos(point.x, point.y)
         self.setZValue(30)
         self._path = marker_path(series.marker, self.R)
+        if point.filled:
+            self.setToolTip(FILLED_TIP)
+
+    @property
+    def hollow(self) -> bool:
+        """Filled points (bridged, not read) are drawn as an outline only."""
+        return self.point.filled
 
     def boundingRect(self):
         r = self.R + 4
@@ -185,6 +202,16 @@ class MarkerItem(QGraphicsItem):
             painter.setPen(QPen(QColor("#FFC107"), 3.0))
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawEllipse(QPointF(0, 0), self.R + 2.5, self.R + 2.5)
+        if self.hollow:
+            pen = QPen(color, 1.4, Qt.PenStyle.DashLine)
+            pen.setDashPattern([2.0, 1.5])
+            painter.setPen(QPen(QColor(255, 255, 255, 200 if not self.dim else 120), 3.0))
+            painter.setBrush(QColor(255, 255, 255, 150 if not self.dim else 90))
+            painter.drawPath(self._path)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPath(self._path)
+            return
         painter.setPen(QPen(QColor(255, 255, 255, 230 if not self.dim else 140), 1.0))
         painter.setBrush(color)
         painter.drawPath(self._path)
@@ -231,6 +258,138 @@ class CalMarkerItem(QGraphicsItem):
         painter.setPen(QColor("white"))
         painter.setFont(self._font)
         painter.drawText(r, Qt.AlignmentFlag.AlignCenter, self.text)
+
+
+class ProposalMarkerItem(CalMarkerItem):
+    """A calibration point *proposed* from the PDF, not applied yet: dashed, with a "?" on its tag."""
+
+    def __init__(self, name: str, value: float):
+        super().__init__(name, value)
+        self.text += " ?"
+        fm = QFontMetricsF(self._font)
+        self._tw = fm.horizontalAdvance(self.text) + 8
+        self.setZValue(42)
+
+    def paint(self, painter: QPainter, option, widget=None):
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        dashed = QPen(self.color, 1.6, Qt.PenStyle.DashLine)
+        dashed.setDashPattern([2.5, 2.0])
+        for p in (QPen(QColor(255, 255, 255, 220), 3.5), dashed):
+            painter.setPen(p)
+            painter.drawLine(QPointF(-12, 0), QPointF(-4, 0))
+            painter.drawLine(QPointF(4, 0), QPointF(12, 0))
+            painter.drawLine(QPointF(0, -12), QPointF(0, -4))
+            painter.drawLine(QPointF(0, 4), QPointF(0, 12))
+            painter.drawEllipse(QPointF(0, 0), 7, 7)
+        r = QRectF(self._label_at, QSize(int(self._tw), int(self._th)))
+        painter.setPen(dashed)
+        painter.setBrush(QColor(255, 255, 255, 235))
+        painter.drawRoundedRect(r, 3, 3)
+        painter.setPen(self.color)
+        painter.setFont(self._font)
+        painter.drawText(r, Qt.AlignmentFlag.AlignCenter, self.text)
+
+
+class CandidateItem(QGraphicsItem):
+    """A series found automatically and not accepted yet: a translucent dashed curve (lines) or dashed
+    rings (markers), the same size on screen at any zoom. Filled points get a small hollow square.
+
+    `state` is "normal", "highlight" (the row under the mouse in the Auto tab) or "faded"."""
+
+    RING = 7.0      # smallest marker ring radius, screen pixels (drawn around the symbol it found)
+    DOT = 2.2       # dot at each point read, screen pixels
+
+    def __init__(self, candidate, zoom: float = 1.0, state: str = "normal"):
+        super().__init__()
+        self.candidate = candidate
+        self.state = state
+        self.color = QColor(getattr(candidate, "color", "#888888") or "#888888")
+        pts = list(getattr(candidate, "points", []) or [])
+        self.points = [QPointF(float(x), float(y)) for x, y in pts]
+        self.filled = list(getattr(candidate, "filled", []) or [False] * len(pts))
+        self.is_line = getattr(candidate, "kind", "line") != "markers"
+        style = getattr(candidate, "style", None) or {}
+        try:   # symbol size in points, when the extractor knows it: the ring goes just outside the symbol
+            self.symbol_pt = max(0.0, float(style.get("marker_size") or style.get("marker_size_pt") or 0.0))
+        except (TypeError, ValueError):
+            self.symbol_pt = 0.0
+        self.setZValue(29 if state == "highlight" else 28)
+        self._bounds = QPolygonF(self.points).boundingRect() if self.points else QRectF()
+        self._margin = 1.0
+        self.set_zoom(zoom)
+        self.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+
+    def set_zoom(self, zoom: float) -> None:
+        margin = self.symbol_pt / 2 + (self.RING + 6) / max(zoom, 1e-3)
+        if abs(margin - self._margin) > 1e-9:
+            self.prepareGeometryChange()
+            self._margin = margin
+
+    def boundingRect(self):
+        m = self._margin
+        return self._bounds.adjusted(-m, -m, m, m)
+
+    def paint(self, painter: QPainter, option, widget=None):
+        if not self.points:
+            return
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        scale = max(painter.worldTransform().m11(), 1e-6)   # device pixels per point
+        alpha = {"highlight": 255, "faded": 60}.get(self.state, 170)
+        color = QColor(self.color)
+        color.setAlpha(alpha)
+        halo = QColor(255, 255, 255, min(alpha, 200))
+        wide = self.state == "highlight"
+        if self.is_line:
+            path = QPainterPath(self.points[0])
+            for q in self.points[1:]:
+                path.lineTo(q)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(_cosmetic(halo, 5.0 if wide else 4.0))
+            painter.drawPath(path)
+            painter.setPen(_cosmetic(color, 2.6 if wide else 1.8, Qt.PenStyle.DashLine))
+            painter.drawPath(path)
+            if wide or len(self.points) <= 80:
+                r = self.DOT / scale
+                painter.setPen(_cosmetic(color, 1.0))
+                painter.setBrush(halo)
+                for q, f in zip(self.points, self.filled):
+                    if not f:
+                        painter.drawEllipse(q, r, r)
+        else:
+            r = max(self.RING / scale, self.symbol_pt / 2 + 3 / scale)
+            d = self.DOT / scale
+            ring = _cosmetic(color, 2.0 if wide else 1.5, Qt.PenStyle.DashLine)
+            ring.setDashPattern([2.0, 1.6])
+            for q, f in zip(self.points, self.filled):
+                if f:
+                    continue
+                painter.setPen(_cosmetic(halo, 3.5))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawEllipse(q, r, r)
+                painter.setPen(ring)
+                painter.drawEllipse(q, r, r)
+                painter.setPen(_cosmetic(color, 1.0))     # the centre: the position that will be read
+                painter.setBrush(halo)
+                painter.drawEllipse(q, d, d)
+        # filled (bridged) points: small hollow grey squares, so it's clear they weren't seen
+        s = 2.6 / scale
+        grey = QColor(90, 90, 90, alpha)
+        painter.setPen(_cosmetic(grey, 1.2))
+        painter.setBrush(halo)
+        for q, f in zip(self.points, self.filled):
+            if f:
+                painter.drawRect(QRectF(q.x() - s, q.y() - s, 2 * s, 2 * s))
+
+
+@dataclass
+class Preview:
+    """What the Auto tab wants shown over a figure: candidates, a proposed calibration, the row under
+    the mouse (-1 for none)."""
+
+    figure: Figure
+    candidates: list = field(default_factory=list)
+    highlight: int = -1
+    proposal: object = None            # extract.base.AxisProposal or None
 
 
 class LabelItem(QGraphicsItem):
@@ -844,6 +1003,35 @@ class PointsTool(Tool):
         return None
 
 
+class TraceTool(Tool):
+    """Click on a curve or a marker: the Auto tab traces everything drawn in that colour."""
+
+    mode = Mode.TRACE
+    cursor = Qt.CursorShape.CrossCursor
+    loupe = True
+
+    def hint(self):
+        fig = self.view.current_figure_on_page()
+        if fig is None:
+            return "Select a figure on this page first (or draw a box around one)."
+        return ("Click right on a curve or a marker to trace it (its colour is picked up from the click). "
+                "Kind, colour tolerance and point spacing are in the Auto tab. Esc or V to stop.")
+
+    def press(self, pos, mods):
+        v = self.view
+        fig = v.current_figure_on_page()
+        if fig is None or not fig.rect.contains(pos.x(), pos.y()):
+            under = v.figure_at(pos)
+            if under is not None and under is not fig:
+                v.editor.select_figure(under)
+                v.message.emit(f"Selected {under.display_name()}. Click on one of its curves to trace it.")
+            else:
+                v.message.emit("Click on a curve inside the selected figure's box.")
+            return None
+        v.traceClicked.emit(fig, pos.x(), pos.y())
+        return None
+
+
 class DeleteTool(Tool):
     mode = Mode.DELETE
     cursor = Qt.CursorShape.PointingHandCursor
@@ -857,7 +1045,8 @@ class DeleteTool(Tool):
         return None
 
 
-TOOLS: dict[str, type[Tool]] = {t.mode: t for t in (SelectTool, BoxTool, CalibrateTool, PointsTool, DeleteTool)}
+TOOLS: dict[str, type[Tool]] = {t.mode: t for t in (SelectTool, BoxTool, CalibrateTool, PointsTool, TraceTool,
+                                                      DeleteTool)}
 
 
 # ====================================================================== the view
@@ -870,6 +1059,7 @@ class PageView(QGraphicsView):
     hintChanged = Signal(str)
     message = Signal(str)                   # short status-bar message
     cursorMoved = Signal(float, float)      # page position under the mouse (nan, nan when outside)
+    traceClicked = Signal(object, float, float)   # Trace mode: (figure, x, y) clicked on a curve
 
     def __init__(self, editor: Editor, parent=None, base_scale: float = 2.0):
         super().__init__(parent)
@@ -899,6 +1089,8 @@ class PageView(QGraphicsView):
         self._base: tuple[QImage, QRectF] | None = None
         self._detail: tuple[QImage, QRectF, float] | None = None
         self._items: dict[str, FigureItems] = {}
+        self.preview: Preview | None = None
+        self._preview_items: list[QGraphicsItem] = []
         self.selection: list[tuple[Figure, Series, Point]] = []
         self._drag: _Drag | None = None
         self._pan: _PanDrag | None = None
@@ -1087,6 +1279,9 @@ class PageView(QGraphicsView):
         self.fit_rect(QRectF(r.x0, r.y0, r.width, r.height), 0.08)
 
     def _zoomed(self):
+        for it in self._preview_items:
+            if isinstance(it, CandidateItem):
+                it.set_zoom(self.zoom)
         self.loupe.invalidate()
         self._schedule_detail()
         self.zoomChanged.emit(self.zoom)
@@ -1347,6 +1542,7 @@ class PageView(QGraphicsView):
         for fig in figs:
             self._build(fig)
         self._paint_selection()
+        self._build_preview()
         self.refresh_hint()
 
     def rebuild_figure(self, fig: Figure) -> None:
@@ -1414,6 +1610,41 @@ class PageView(QGraphicsView):
                 scene.addItem(m)
                 items.points[id(p)] = m
         self._items[fig.id] = items
+
+    # ------------------------------------------------------------------ preview of automatic results
+    def set_preview(self, preview: Preview | None) -> None:
+        """Show candidates / a proposed calibration over a figure (None clears it)."""
+        self.preview = preview
+        self._build_preview()
+
+    def preview_items(self) -> list[QGraphicsItem]:
+        return list(self._preview_items)
+
+    def _build_preview(self) -> None:
+        for it in self._preview_items:
+            if it.scene() is not None:
+                self.scene().removeItem(it)
+        self._preview_items = []
+        pv = self.preview
+        if pv is None or self.document is None or pv.figure.page != self.page or \
+                not any(f is pv.figure for f in self.editor.project.figures):
+            return
+        out: list[QGraphicsItem] = []
+        for i, cand in enumerate(pv.candidates):
+            state = "normal" if pv.highlight < 0 else ("highlight" if i == pv.highlight else "faded")
+            out.append(CandidateItem(cand, self.zoom, state))
+        prop = pv.proposal
+        cal = getattr(prop, "calibration", None)
+        if cal is not None:
+            for name in CAL_POINTS:
+                cp = getattr(cal, name, None)
+                if cp is not None:
+                    m = ProposalMarkerItem(name, cp.value)
+                    m.setPos(cp.x, cp.y)
+                    out.append(m)
+        for it in out:
+            self.scene().addItem(it)
+        self._preview_items = out
 
     def _overlay_items(self, fig: Figure, selected: bool) -> list[QGraphicsItem]:
         """Light lines showing what the calibration implies: the two axes through the markers, lines
@@ -1563,6 +1794,8 @@ class PageView(QGraphicsView):
         if key == Qt.Key.Key_Escape:
             if self._drag is not None:
                 self.cancel_drag()
+            elif self.mode == Mode.TRACE:
+                self.set_mode(Mode.SELECT)
             else:
                 self.clear_selection()
             return

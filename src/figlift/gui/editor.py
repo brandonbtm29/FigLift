@@ -7,7 +7,9 @@ listen to those signals, so they never need to know about each other.
 
 All positions are PDF page coordinates (points), like the model.
 
-Phase 2 (automatic extraction) can add series with ``add_series(..., points=[...])`` as one undo step.
+Phase 2 (automatic extraction) adds whole series found automatically with :meth:`Editor.add_built_series`
+and replaces a calibration read from the PDF with :meth:`Editor.set_calibration`, each one undo step
+(several of them can be grouped with ``undo_stack.beginMacro``).
 """
 
 from __future__ import annotations
@@ -297,6 +299,17 @@ class Editor(QObject):
         self._set_calibration(fig, f"Change {name.upper()} value",
                               lambda c: setattr(c, name.lower(), AxisPoint(old.x, old.y, float(value))))
 
+    def set_calibration(self, fig: Figure, calibration: Calibration, text: str = "Set calibration") -> None:
+        """Replace all four points and both scales of `fig`'s calibration with `calibration` (one step)."""
+        state = calibration.to_dict()
+
+        def change(c: Calibration) -> None:
+            new = Calibration.from_dict(state)
+            for k in (*CAL_POINTS, "x_scale", "y_scale"):
+                setattr(c, k, getattr(new, k))
+
+        self._set_calibration(fig, text, change)
+
     def set_axis_scale(self, fig: Figure, axis: str, scale: str) -> None:
         attr = "x_scale" if axis == "x" else "y_scale"
         self._set_calibration(fig, f"{axis.upper()} axis {scale}", lambda c: setattr(c, attr, scale))
@@ -314,6 +327,28 @@ class Editor(QObject):
             series.name = f"Series {n}"
         if points:
             series.points = list(points)
+        previous_active = self.active_series(fig)
+
+        def do():
+            fig.series.append(series)
+            self._active[fig.id] = series.id
+            self.seriesChanged.emit(fig)
+            self.currentChanged.emit()
+
+        def undo():
+            i = _index_of(fig.series, series)
+            if i >= 0:
+                fig.series.pop(i)
+            if previous_active is not None:
+                self._active[fig.id] = previous_active.id
+            self.seriesChanged.emit(fig)
+            self.currentChanged.emit()
+
+        self._push(f"Add {series.name}", do, undo)
+        return series
+
+    def add_built_series(self, fig: Figure, series: Series) -> Series:
+        """Append a series made elsewhere (e.g. an accepted automatic candidate) and make it active."""
         previous_active = self.active_series(fig)
 
         def do():
@@ -391,16 +426,21 @@ class Editor(QObject):
     def move_points(self, fig: Figure, moves: list[tuple[Series, Point, tuple[float, float], tuple[float, float]]],
                     merge_key=None) -> None:
         """Move points: (series, point, (old_x, old_y), (new_x, new_y)) each. The point objects keep
-        their identity. Pass a `merge_key` to fold repeated small moves (arrow keys) into one step."""
+        their identity. Pass a `merge_key` to fold repeated small moves (arrow keys) into one step.
+
+        A moved point that was *filled* (bridged across a crossing by an extractor) becomes an ordinary
+        point: the user has now placed it. Undo makes it filled again."""
         moves = [m for m in moves if m[2] != m[3]]
         if not moves:
             return
+        was_filled = [m[1].filled for m in moves]
 
         def apply(which):
             def f():
                 touched = []
-                for series, point, old, new in moves:
+                for (series, point, old, new), filled in zip(moves, was_filled):
                     point.x, point.y = new if which == "new" else old
+                    point.filled = False if which == "new" else filled
                     if series not in touched:
                         touched.append(series)
                 for s in touched:

@@ -6,8 +6,8 @@ metadata sheet that records exactly where every number came from.
 
 Everything runs on your computer: no server, no account, no upload.
 
-> Status: **v0.1.0, Phase 1 (manual digitizing)**. Automatic extraction from vector PDFs and images is
-> next (see [docs/ROADMAP.md](docs/ROADMAP.md)).
+> Status: **v0.2.0, Phase 2 (automatic extraction)**. Next: labels and multi-panel figures (see
+> [docs/ROADMAP.md](docs/ROADMAP.md)).
 
 ## What it does today
 
@@ -19,6 +19,10 @@ Everything runs on your computer: no server, no account, no upload.
   Accepts `1E+8`, `10^3`, `0,1` and `−5`.
 - **Add points:** click data points into one or more series (name, colour and marker per series), with a
   magnifier loupe, drag to move, arrow keys to nudge, full undo/redo.
+- **Automatic (Auto tab):** read the axes from the PDF's tick numbers; find every series exactly from a
+  vector figure's drawing (named from the legend); trace image figures by colour, or click one curve to
+  trace just that one. Where curves cross, the hidden stretch is bridged with a straight line and those
+  **filled points** are flagged everywhere (hollow on the figure, grey italics in Excel).
 - **Check:** points and the calibrated axes are drawn over the original figure; a live table shows the
   values.
 - **Export:** an `.xlsx` with one sheet per figure (data + native scatter chart, log axes kept), and a

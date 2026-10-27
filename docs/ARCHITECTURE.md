@@ -36,7 +36,7 @@ Roadmap and reasoning: https://claude.ai/artifact/64r7HBXiKrnuquU7FpTxfC
 | `updater.py` | Update button logic: newest `vX.Y.Z` tag on GitHub, `git fetch` + fast-forward `main`, `pip install -e .` if `pyproject.toml` changed. |
 | `crash_log.py` | Errors to `%LOCALAPPDATA%\FigLift\logs\figlift.log` (macOS `~/Library/Logs/FigLift`), dialog instead of a crash. |
 | `shortcuts.py` | Desktop/Start-menu shortcut (Windows), `~/Applications/FigLift.app` (macOS), `.desktop` (Linux). |
-| `gui/` | PySide6 app: `app.py` (entry), `main_window.py`, `page_view.py` (page canvas, box drawing, calibration/point editing, overlay), `figure_panel.py` (figure details, calibration, series, data table), `settings_dialog.py`, `update_dialog.py`. |
+| `gui/` | PySide6 app: `app.py` (entry), `main_window.py`, `page_view.py` (page canvas, box drawing, calibration/point editing, overlay), `figure_panel.py` (figure details, calibration, series, data table), `auto_panel.py` (Auto tab: read axes, find series, trace a curve, candidate review), `workers.py` (background extraction with its own PdfDocument; stale results dropped), `editor.py` (project + undo stack + value parser), `settings_dialog.py`, `update_dialog.py`. |
 
 ## API contracts (shared between modules)
 
@@ -67,3 +67,20 @@ def score_manual(case_dir, click_noise_pt: float = 0.1, seed: int = 0) -> CaseSc
   and never hit the network (`FIGLIFT_NO_UPDATE_CHECK=1`).
 - No publisher PDFs in the repo or tests: use synthetic figures (`bench/synth.py`) or PDFs generated
   in the test itself.
+
+## Phase 2: automatic extraction
+
+| Module | Role |
+|---|---|
+| `extract/base.py` | `Candidate` (a found series in page coords: kind line/markers, colour, marker, `filled` flags, method, confidence, notes), `TickLabel`, `AxisProposal`, `accept(candidate, figure) -> Series`. Extractors never change the project; the user reviews candidates and accepts them. |
+| `extract/axes.py` | `propose_calibration(doc, page, rect) -> AxisProposal | None`: reads numeric tick labels from the PDF text layer (vector figures), finds their tick marks, picks the outermost two per axis, detects log axes. `parse_number(text) -> float | None` for "1E+8", "10^3", "10³", "0,1", "−5". |
+| `extract/vector.py` | `find_series(doc, page, rect, calibration=None) -> list[Candidate]`: reads drawing paths inside the box, drops axes, ticks, grid, frame, legend and text, groups the rest by style (colour, width, dashes, fill) into line series (path vertices) and marker series (symbol centres). |
+| `extract/raster.py` | Image figures: `render_region`, `dominant_colors`, `color_at`, `trace(doc, page, rect, color, kind="auto", seed=None, ...) -> Candidate | None`, `find_series(doc, page, rect, calibration=None) -> list[Candidate]`. Colour masks, axis/grid removal, column-wise line tracing, marker blobs. |
+| `extract/crossings.py` | Where curves cross or overlap, the hidden stretch is ambiguous. The tracer follows the curve with continuity (predicts the next y from the recent slope), marks columns where the curve can't be told apart (merged runs, covered by another colour), and fills them with a straight line (secant) between the nearest unambiguous points on each side. Those points get `filled=True`. |
+| `bench/crossings.py` | 8 crossing-line cases (`cross_NNN`: different colours, same colour, dashed, thick/thin, shallow and steep angles), same folder format as `synth.py`; `crossing_report` compares errors on filled vs clean points. CLI `figlift-cli bench crossings generate|report OUT`. |
+| `bench/auto.py` | `score_auto(case_dir, method, calibration)` / `run_auto(...)`, CLI `figlift-cli bench score-auto OUT --method vector|raster [--calibration true|auto]`. Gates: vector 0.1 %, image 1 % of the axis range. |
+
+Notes: `raster.dominant_colors` returns `ColorShare(color, fraction)` with `.is_dark`/`.is_neutral`; `raster.trace` takes `tolerance` as an RGB distance (auto 22–60), `x_step_pt` (default 2 pt, Douglas–Peucker 0.05 pt first) and `bridge="secant"|"smooth"`; steep stretches are traced by rows. Candidate `style` keys: vector `marker_size`; raster `marker_size_pt`, `hollow`, `stroke_pt`, `tolerance`. Vector extraction reads the page through `doc._doc` (characters and drawings).
+
+Filled points (`Point.filled`) are stored in projects as `[x, y, "filled"]`, drawn hollow on the figure,
+and exported in grey italics with a count on the Metadata sheet: they are an interpolation, not a reading.

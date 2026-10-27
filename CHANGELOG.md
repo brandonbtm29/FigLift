@@ -8,6 +8,44 @@ Versions follow [semantic versioning](https://semver.org): **MAJOR.MINOR.PATCH**
 
 Each release is tagged `vX.Y.Z` on GitHub; the app's **Update** button only sees those tags.
 
+## 0.2.0 - 2026-10-27
+
+Phase 2 of the roadmap: FigLift can now find the data by itself. Everything it finds is shown dashed on
+the figure first; you tick what's right and add it.
+
+### Added
+- **Auto tab** for the selected figure:
+  - **Read axes from the PDF**: on vector figures, the tick numbers printed in the PDF are read and the
+    axes are calibrated for you (log axes, "1E+8", "10³" and "0,1" included). Check the dashed markers,
+    then Apply.
+  - **Find series**: on vector figures, every curve and marker series is read exactly from the PDF's own
+    drawing, named from the legend when there is one. On image figures, each colour is traced from the
+    pixels instead.
+  - **Trace a curve** (toolbar, shortcut T): click a curve or a marker and FigLift traces that one series.
+    Kind (line or markers), colour tolerance and point spacing can be set; "Find colours" lists the
+    figure's colours to trace.
+  - A list of what was found (colour, kind, number of points) with hover highlighting; "Add selected"
+    turns them into series in one step (Ctrl+Z undoes it).
+- **Crossing lines are bridged.** Where two curves cross or overlap, the hidden stretch is filled with a
+  straight line between the nearest clear points on either side. These **filled points** are drawn hollow,
+  shown in grey italics in the data table and in Excel, counted on the Metadata sheet and listed in CSV
+  exports, so a filled value is never mistaken for a reading. Moving one by hand makes it a normal point.
+- The series list shows where each series came from (by hand, PDF drawing or image).
+- Benchmarks: `figlift-cli bench score-auto` (vector and image extraction) and 8 crossing-line test
+  figures (`figlift-cli bench crossings generate`).
+
+### How well it works (synthetic benchmark)
+- Vector figures: 24 of 24 exact (error 0.000 %), also with axes read automatically.
+- Crossing lines (image): 8 of 8 within 1 % of the axis range; about 3 % of points filled.
+- Image figures in general: 14 of 24 pass. The rest have markers hidden under other series or nearly
+  identical curves, which can't be recovered from the pixels.
+
+### Known issues
+- Axes can only be read from vector figures for now; image figures still need Calibrate (OCR comes later).
+  Some publishers draw tick numbers as outlines, which also needs OCR.
+- Large multi-panel image boxes can take 5–20 s to search; box one panel at a time for speed.
+- Error bars are recognised but not exported yet.
+
 ## 0.1.0 - 2026-10-27
 
 First version: Phase 0 (benchmark) and Phase 1 (manual digitizing) of the roadmap.

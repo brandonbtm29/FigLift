@@ -85,6 +85,7 @@ MODE_ACTIONS = [  # mode, text, shortcut, tooltip
     (Mode.BOX, "Draw figure box", "B", "Drag a box around a plot to start digitizing it"),
     (Mode.CALIBRATE, "Calibrate", "C", "Click two labeled ticks on each axis and type their values"),
     (Mode.POINTS, "Add points", "A", "Click on the data to add points to the active series"),
+    (Mode.TRACE, "Trace curve", "T", "Click on a curve or marker to trace it automatically (Auto tab)"),
     (Mode.DELETE, "Delete points", "D", "Click a point to delete it"),
 ]
 
@@ -106,6 +107,20 @@ HOW_TO = """
 <li><b>Export to Excel…</b> writes one sheet per figure with a chart, plus a metadata sheet.
     <b>Save project</b> keeps your work to continue later.</li>
 </ol>
+<h3>Automatic extraction (Auto tab)</h3>
+<ul>
+<li><b>Read axes from the PDF</b> reads the numbers printed on the axes (figures drawn in the PDF, not
+    pasted in as images). The proposed X1..Y2 appear as dashed markers: <b>Apply</b> or <b>Discard</b>.</li>
+<li><b>Find series</b> reads every curve and set of markers from the PDF's drawing; for an image figure
+    it traces the picture instead. <b>Trace curve</b> (T): click on one curve to trace just that colour.
+    Kind, colour tolerance and point spacing are in the Auto tab.</li>
+<li>What is found is shown dashed on the page; hover a row to pick it out. Untick what isn't data,
+    rename the rest, then <b>Add selected to figure</b> (one Ctrl+Z undoes it). Check the result and fix
+    any point by hand, as with clicked points.</li>
+</ul>
+<p><b>Filled points</b> are drawn hollow and shown in grey italics: where two curves cross, the hidden
+stretch can't be read, so it is bridged with a straight line between the nearest clear points. They are
+an interpolation, not a reading; the export marks them. Drag one to place it yourself.</p>
 <p><b>Navigating:</b> Ctrl + mouse wheel zooms, middle-drag or Space + drag pans.
 Ctrl+Z undoes any change.</p>
 """
@@ -210,6 +225,19 @@ def _draw_icon(name: str, p: QPainter) -> None:
         p.setPen(QPen(accent, 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
         p.drawLine(QPointF(18, 3), QPointF(18, 11))
         p.drawLine(QPointF(14, 7), QPointF(22, 7))
+    elif name == "trace":
+        # magic wand: a stick with a sparkle at its tip
+        p.setPen(QPen(ICON_INK, 2.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawLine(QPointF(4, 20), QPointF(13.5, 10.5))
+        p.setPen(QPen(accent, 1.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        for a, b in (((17, 3), (17, 8)), ((14.5, 5.5), (19.5, 5.5)), ((21, 10), (21, 13)),
+                     ((19.5, 11.5), (22.5, 11.5)), ((11, 3), (11, 5)), ((10, 4), (12, 4))):
+            p.drawLine(QPointF(*a), QPointF(*b))
+        p.setPen(QPen(QColor("#D55E00"), 1.4, Qt.PenStyle.DashLine))
+        path = QPainterPath()
+        path.moveTo(15, 21)
+        path.cubicTo(17, 16, 19, 18, 22, 15)
+        p.drawPath(path)
     elif name == "delete":
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QColor("#0072B2"))
@@ -391,6 +419,12 @@ class MainWindow(QMainWindow):
         self.view.cursorMoved.connect(self._cursor_moved)
         self.panel.figureActivated.connect(self.show_figure)
         self.panel.recalibrateRequested.connect(self.recalibrate)
+        auto = self.panel.auto
+        auto.document_path = lambda: str(self.doc.path) if self.doc is not None else None
+        auto.previewChanged.connect(self.view.set_preview)
+        auto.traceModeRequested.connect(self._trace_requested)
+        auto.message.connect(lambda m: self.statusBar().showMessage(m, 5000))
+        self.view.traceClicked.connect(auto.trace_at)
         self.editor.dirtyChanged.connect(lambda _d: self._update_title())
         self.editor.currentChanged.connect(self._update_actions)
         self.editor.figuresChanged.connect(self._update_actions)
@@ -465,7 +499,7 @@ class MainWindow(QMainWindow):
         self.mode_group.setExclusive(True)
         self.mode_actions: dict[str, QAction] = {}
         icons = {Mode.SELECT: "select", Mode.BOX: "box", Mode.CALIBRATE: "calibrate", Mode.POINTS: "points",
-                 Mode.DELETE: "delete"}
+                 Mode.TRACE: "trace", Mode.DELETE: "delete"}
         for mode, text, key, tip in MODE_ACTIONS:
             a = A(text, lambda m=mode: self.view.set_mode(m), key, icons[mode], f"{tip} ({key})", checkable=True)
             self.mode_group.addAction(a)
@@ -619,6 +653,7 @@ class MainWindow(QMainWindow):
             self.dock.setVisible(has_doc)
 
     def _page_changed(self, page: int):
+        self.panel.auto.page_shown(page)
         self.page_spin.blockSignals(True)
         self.page_spin.setValue(page + 1)
         self.page_spin.blockSignals(False)
@@ -637,6 +672,18 @@ class MainWindow(QMainWindow):
             self.panel.show_tab("axes")
         elif mode == Mode.POINTS:
             self.panel.show_tab("data")
+        elif mode == Mode.TRACE:
+            self.panel.show_tab("auto")
+        self.panel.auto.set_trace_active(mode == Mode.TRACE)
+
+    def _trace_requested(self, on: bool):
+        if self.doc is None:
+            self.panel.auto.set_trace_active(False)
+            return
+        fig = self.editor.current_figure
+        if on and fig is not None and fig.page != self.view.page:
+            self.view.fit_figure(fig)
+        self.view.set_mode(Mode.TRACE if on else Mode.SELECT)
 
     def _cursor_moved(self, x: float, y: float):
         fig = self.view.current_figure_on_page()
@@ -1203,6 +1250,7 @@ class MainWindow(QMainWindow):
         self._save_settings()
         self.hide()
         self._stop_update_worker()
+        self.panel.auto.shutdown()
         if self.doc is not None:
             self.view.set_document(None)
             self.doc.close()

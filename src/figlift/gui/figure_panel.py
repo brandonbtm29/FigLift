@@ -1,13 +1,15 @@
 """The right-hand panel: the project's figures, and details of the selected one.
 
 Top: every figure in the project, grouped by page (click to jump to it).
-Below, for the selected figure, three tabs:
+Below, for the selected figure, four tabs:
 
 - **Details**: label, caption, axis titles and units.
 - **Axes**: the calibration points X1..Y2 (position and editable value), log/linear scales, and a status
   line that says in plain words what's wrong if the calibration can't be used.
 - **Series && data**: the series (name, colour, marker; the selected row is the one new points go to)
-  and a live table of the active series' values with a "Copy data" button.
+  and a live table of the active series' values with a "Copy data" button. Points that were *filled* in
+  across a crossing by an extractor are shown in grey italics.
+- **Auto**: automatic extraction (read axes, find or trace series), see ``auto_panel.py``.
 
 The panel only edits through the `Editor` and refreshes from its signals, updating only the parts that
 changed.
@@ -41,13 +43,20 @@ from PySide6.QtWidgets import (
 )
 
 from ..core.calibration import LINEAR, LOG
-from ..core.model import MARKERS, Figure, Series
+from ..core.model import MANUAL, MARKERS, Figure, Series
+from .auto_panel import AutoPanel
 from .editor import CAL_POINTS, Editor, format_value, parse_value
-from .page_view import marker_path
+from .page_view import FILLED_TIP, marker_path
 
 OK_COLOR = "#2e7d32"
 BAD_COLOR = "#c62828"
 CAL_NAMES = {"x1": "X1", "x2": "X2", "y1": "Y1", "y2": "Y2"}
+METHOD_TAGS = {  # series.method -> (short tag, tooltip)
+    MANUAL: ("hand", "Points clicked by hand"),
+    "vector": ("PDF", "Read from the PDF's drawing (vector paths)"),
+    "raster": ("image", "Traced from the figure's image (pixels)"),
+}
+TABS = {"details": 0, "axes": 1, "data": 2, "auto": 3}
 
 
 def dot_icon(color: str, size: int = 12) -> QIcon:
@@ -76,9 +85,17 @@ def marker_icon(marker: str, color: str = "#455a64", size: int = 16) -> QIcon:
 
 
 def data_tsv(fig: Figure, series: Series) -> str:
-    """The values of `series` as tab-separated text with a header row (pastes cleanly into Excel)."""
-    rows = [f"{fig.axis_header('x')}\t{fig.axis_header('y')}"]
-    rows += [f"{x:.10g}\t{y:.10g}" for x, y in fig.data(series)]
+    """The values of `series` as tab-separated text with a header row (pastes cleanly into Excel).
+
+    When some points were filled in across a crossing (not read from the figure), a third column
+    "filled" says which ("yes")."""
+    data = fig.data_rows(series)
+    if any(f for _x, _y, f in data):
+        rows = [f"{fig.axis_header('x')}\t{fig.axis_header('y')}\tfilled"]
+        rows += [f"{x:.10g}\t{y:.10g}\t{'yes' if f else ''}" for x, y, f in data]
+    else:
+        rows = [f"{fig.axis_header('x')}\t{fig.axis_header('y')}"]
+        rows += [f"{x:.10g}\t{y:.10g}" for x, y, _f in data]
     return "\n".join(rows) + "\n"
 
 
@@ -156,6 +173,9 @@ class FigurePanel(QWidget):
         self.tabs.addTab(self._details_tab(), "Details")
         self.tabs.addTab(self._axes_tab(), "Axes")
         self.tabs.addTab(self._series_tab(), "Series && data")
+        self.auto = AutoPanel(editor)
+        self.tabs.addTab(self.auto, "Auto")
+        self.tabs.setTabToolTip(3, "Read axes and find series automatically")
         self.splitter.addWidget(bottom)
         self.splitter.setStretchFactor(0, 1)
         self.splitter.setStretchFactor(1, 3)
@@ -276,14 +296,17 @@ class FigurePanel(QWidget):
         hint.setWordWrap(True)
         hint.setStyleSheet("color:#5f6368")
         lay.addWidget(hint)
-        self.series_table = QTableWidget(0, 4)
-        self.series_table.setHorizontalHeaderLabels(["Colour", "Name", "Marker", "Points"])
+        self.series_table = QTableWidget(0, 5)
+        self.series_table.setHorizontalHeaderLabels(["Colour", "Name", "Marker", "Points", "From"])
         self.series_table.verticalHeader().setVisible(False)
         hh = self.series_table.horizontalHeader()
         hh.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         hh.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         hh.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         hh.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        hh.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        self.series_table.horizontalHeaderItem(4).setToolTip("How the points were made: by hand, read from "
+                                                             "the PDF's drawing, or traced from the image")
         self.series_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.series_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.series_table.setEditTriggers(QAbstractItemView.EditTrigger.DoubleClicked
@@ -434,7 +457,7 @@ class FigurePanel(QWidget):
         if 0 <= row < self.series_table.rowCount():
             cell = self.series_table.item(row, 3)
             if cell is not None:
-                cell.setText(str(len(series.points)))
+                self._set_count(cell, series)
         if series is self.editor.active_series(fig):
             self._refresh_data()
 
@@ -544,6 +567,8 @@ class FigurePanel(QWidget):
                 table.setCellWidget(row, 0, btn)
                 name = QTableWidgetItem(s.name)
                 name.setData(Qt.ItemDataRole.UserRole, s.id)
+                tag, tip = METHOD_TAGS.get(s.method, (s.method, s.method))
+                name.setToolTip(f"{tip}.\n{s.notes}".strip() if s.notes else f"{tip}.")
                 if s is active:
                     f = name.font()
                     f.setBold(True)
@@ -555,15 +580,31 @@ class FigurePanel(QWidget):
                 combo.setCurrentText(s.marker)
                 combo.currentTextChanged.connect(lambda m, ser=s: self._set_marker(ser, m))
                 table.setCellWidget(row, 2, combo)
-                count = QTableWidgetItem(str(len(s.points)))
+                count = QTableWidgetItem()
                 count.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
                 count.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                self._set_count(count, s)
                 table.setItem(row, 3, count)
+                method = QTableWidgetItem(tag)
+                method.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                method.setToolTip(tip)
+                method.setForeground(QBrush(QColor("#5f6368")))
+                small = method.font()
+                small.setPointSizeF(max(7.0, small.pointSizeF() * 0.9))
+                method.setFont(small)
+                method.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                table.setItem(row, 4, method)
                 if s is active:
                     table.selectRow(row)
             self.remove_series_btn.setEnabled(len(fig.series) > 0)
         finally:
             self._updating = False
+
+    @staticmethod
+    def _set_count(cell: QTableWidgetItem, series: Series) -> None:
+        cell.setText(str(len(series.points)))
+        k = sum(p.filled for p in series.points)
+        cell.setToolTip(f"{k} of them filled in across a crossing (not read from the figure)" if k else "")
 
     def _refresh_data(self) -> None:
         fig = self.figure
@@ -577,11 +618,15 @@ class FigurePanel(QWidget):
             return
         table.setHorizontalHeaderLabels([fig.axis_header("x"), fig.axis_header("y")])
         n = len(series.points)
-        self.data_title.setText(f"{series.name}: {n} point{'s' if n != 1 else ''}")
-        values = fig.data(series)
+        n_filled = sum(p.filled for p in series.points)
+        extra = f" ({n_filled} filled)" if n_filled else ""
+        self.data_title.setText(f"{series.name}: {n} point{'s' if n != 1 else ''}{extra}")
+        values = fig.data_rows(series)
         table.setUpdatesEnabled(False)
         table.setRowCount(len(values))
-        for row, (x, y) in enumerate(values):
+        grey = QBrush(QColor("#80868b"))
+        normal = QBrush(QColor("#202124"))
+        for row, (x, y, filled) in enumerate(values):
             for col, v in enumerate((x, y)):
                 item = table.item(row, col)
                 if item is None:
@@ -589,11 +634,21 @@ class FigurePanel(QWidget):
                     item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
                     table.setItem(row, col, item)
                 item.setText(format_value(v))
+                f = item.font()
+                if f.italic() != filled:
+                    f.setItalic(filled)
+                    item.setFont(f)
+                item.setForeground(grey if filled else normal)
+                item.setToolTip(FILLED_TIP if filled else "")
         table.setUpdatesEnabled(True)
         if n and not values:
             self.data_note.setText("Calibrate the axes to see the values of these points.")
         elif not n:
-            self.data_note.setText("Choose Add points in the toolbar and click on the data.")
+            self.data_note.setText("Choose Add points in the toolbar and click on the data, or use the Auto tab.")
+        elif n_filled:
+            self.data_note.setText(f"Sorted by x. The {n_filled} value{'s' if n_filled != 1 else ''} in grey "
+                                   "italics were filled in across a crossing, not read from the figure "
+                                   "(drawn hollow on the page). Move one to place it yourself.")
         else:
             self.data_note.setText("Sorted by x. Values update when you move points or change the calibration.")
         self.copy_btn.setEnabled(bool(values))
@@ -720,5 +775,5 @@ class FigurePanel(QWidget):
         return text
 
     def show_tab(self, name: str) -> None:
-        """Switch to "details", "axes" or "data"."""
-        self.tabs.setCurrentIndex({"details": 0, "axes": 1, "data": 2}.get(name, 0))
+        """Switch to "details", "axes", "data" or "auto"."""
+        self.tabs.setCurrentIndex(TABS.get(name, 0))

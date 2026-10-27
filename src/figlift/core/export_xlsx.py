@@ -26,6 +26,7 @@ from .calibration import LOG
 from .model import Figure, Project, Series
 
 DASH = " – "  # between series name and axis header in column headers
+FILLED_FONT = Font(italic=True, color="808080")  # values bridged across a crossing (Point.filled)
 HEADER_ROW = 3  # row 1: title, row 2: blank, row 3: column headers, data from row 4
 METADATA = "Metadata"
 CAPTION_CHARS = 200
@@ -151,7 +152,8 @@ def _write_figure_sheet(ws, figure: Figure) -> None:
     columns: list[tuple[Series, list[tuple[float, float]], int]] = []
     for i, s in enumerate(figure.series):
         col = 2 * i + 1
-        data = figure.data(s)
+        rows = figure.data_rows(s)
+        data = [(x, y) for x, y, _ in rows]
         columns.append((s, data, col))
         for k, header in enumerate(_headers(figure, s)):
             c = _put(ws, HEADER_ROW, col + k, header)
@@ -159,8 +161,11 @@ def _write_figure_sheet(ws, figure: Figure) -> None:
             c.alignment = Alignment(wrap_text=True, vertical="bottom")
             values = [xy[k] for xy in data]
             fmt = _number_format(values)
-            for r, v in enumerate(values, start=HEADER_ROW + 1):
-                ws.cell(row=r, column=col + k, value=float(v)).number_format = fmt
+            for r, (v, row) in enumerate(zip(values, rows), start=HEADER_ROW + 1):
+                cell = ws.cell(row=r, column=col + k, value=float(v))
+                cell.number_format = fmt
+                if row[2]:  # bridged across a crossing or gap, not seen in the figure
+                    cell.font = FILLED_FONT
             ws.column_dimensions[get_column_letter(col + k)].width = min(max(len(header) * 0.9 + 2, 12), 32)
     ws.freeze_panes = ws.cell(row=HEADER_ROW + 1, column=1)
 
@@ -205,7 +210,9 @@ def _write_metadata(ws, project: Project, rows: list[tuple[Figure, str, str]]) -
     _put(ws, 1, 1, "FigLift export").font = Font(bold=True, size=14)
     _put(ws, 2, 1, "Page coordinates are PDF points (1/72 inch) measured from the top-left corner of the page, "
                    "y increasing downward. Page numbers start at 1. Data values are computed from these "
-                   "positions and each figure's calibration.").font = Font(italic=True)
+                   "positions and each figure's calibration. Grey italic values were not visible in the "
+                   "figure (e.g. where two curves cross) and were filled in along a straight line between the "
+                   "nearest clear points on either side.").font = Font(italic=True)
     pdf = Path(project.pdf_path) if project.pdf_path else None
     info = [("FigLift version", __version__),
             ("Export date", datetime.now().astimezone().isoformat(timespec="seconds")),
@@ -238,7 +245,8 @@ def _write_metadata(ws, project: Project, rows: list[tuple[Figure, str, str]]) -
         cal = fig.calibration
         box = ", ".join(f"{v:.2f}" for v in fig.rect.normalized().to_list())
         methods = ", ".join(sorted({s.method for s in fig.series})) or ""
-        counts = "; ".join(f"{s.name}: {len(s.points)}" for s in fig.series)
+        counts = "; ".join(f"{s.name}: {len(s.points)}" + (f" ({n} filled)" if (n := sum(p.filled for p in s.points)) else "")
+                           for s in fig.series)
         values = [name, fig.label, fig.page + 1, box, _snippet(fig.caption, 500), fig.axis_header("x"),
                   fig.axis_header("y"), cal.x_scale, cal.y_scale, *(_cal_point_text(p) for p in
                   (cal.x1, cal.x2, cal.y1, cal.y2)), methods, counts,
@@ -283,12 +291,23 @@ def export_xlsx(project: Project, path: str | Path, figures: list[Figure] | None
     return path
 
 
+def _row_ranges(rows: list[int]) -> str:
+    """[3, 4, 5, 9] -> "3-5, 9"."""
+    out, start = [], rows[0]
+    for a, b in zip(rows, rows[1:] + [None]):
+        if b != a + 1:
+            out.append(f"{start}-{a}" if a != start else f"{a}")
+            start = b
+    return ", ".join(out)
+
+
 def export_csv(project: Project, figure: Figure, path: str | Path) -> Path:
     """Write one figure's data as CSV: "# key: value" provenance lines, a header row, then the data.
 
     Columns are the same as on the Excel sheet (x and y per series; shorter series leave blanks). The file
     is UTF-8 with a byte-order mark so Excel shows the units correctly; read it in Python with
-    ``encoding="utf-8-sig"`` and ``comment="#"`` (pandas) or ``comments="#"`` (numpy).
+    ``encoding="utf-8-sig"`` and ``comment="#"`` (pandas) or ``comments="#"`` (numpy). Points filled in
+    across a crossing (grey italics in Excel) are listed per series in a "# filled in, not read" line.
     """
     problem = figure.calibration.problem()
     if problem:
@@ -303,6 +322,11 @@ def export_csv(project: Project, figure: Figure, path: str | Path) -> Path:
             *((f"calibration {n}", _cal_point_text(p)) for n, p in
               (("X1", cal.x1), ("X2", cal.x2), ("Y1", cal.y1), ("Y2", cal.y2))),
             ("resolution", _resolution_text(figure))]
+    for s in figure.series:   # points bridged across a crossing (grey italics in Excel): name the data rows
+        rows = [i + 1 for i, (_x, _y, f) in enumerate(figure.data_rows(s)) if f]
+        if rows:
+            meta.append((f"filled in, not read ({s.name})",
+                         f"{len(rows)} of {len(s.points)} points, data rows {_row_ranges(rows)}"))
     header, columns = [], []
     for s in figure.series:
         header += _headers(figure, s)

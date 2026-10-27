@@ -2,6 +2,8 @@
 
     python -m figlift.bench generate OUT [-n 24] [--seed 0]
     python -m figlift.bench score OUT [--noise 0.1]
+    python -m figlift.bench score-auto OUT [--method vector|raster] [--calibration true|auto]
+    python -m figlift.bench crossings generate|report OUT    (crossing-line cases, Phase 2)
 
 ``generate`` writes the synthetic cases; ``score`` runs the simulated manual (Phase 1) user over them and
 writes ``report.md`` and ``report.csv`` into OUT. A top-level CLI can delegate here with ``main(argv)``.
@@ -24,10 +26,20 @@ def build_parser(prog: str = "python -m figlift.bench") -> argparse.ArgumentPars
     s.add_argument("out", help="folder written by 'generate'")
     s.add_argument("--noise", type=float, default=0.1, help="click noise, points (default 0.1)")
     s.add_argument("--seed", type=int, default=0, help="random seed for the click noise (default 0)")
+    a = sub.add_parser("score-auto", help="score Phase 2 automatic extraction (vector or raster) on generated cases")
+    a.add_argument("out", help="folder written by 'generate'")
+    a.add_argument("--method", choices=["vector", "raster"], default="vector")
+    a.add_argument("--calibration", choices=["true", "auto"], default="true",
+                   help="'true' = exact ticks (measures extraction only); 'auto' = read from the figure")
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if argv[:1] == ["crossings"]:  # crossing-line cases for image tracing (Phase 2)
+        from .crossings import main as crossings_main
+
+        return crossings_main(argv[1:])
     args = build_parser().parse_args(argv)
     if args.command == "generate":
         from .synth import generate
@@ -35,6 +47,18 @@ def main(argv: list[str] | None = None) -> int:
         dirs = generate(args.out, n=args.n, seed=args.seed)
         print(f"Wrote {len(dirs)} cases to {args.out}")
         return 0
+
+    if args.command == "score-auto":
+        from .auto import run_auto
+
+        try:
+            rep = run_auto(args.out, args.method, args.calibration)
+        except FileNotFoundError as exc:
+            print(exc, file=sys.stderr)
+            return 2
+        print(rep.summary())
+        print(f"Report: {rep.md_path}")
+        return 0 if rep.passed else 1
 
     from .score import run
 

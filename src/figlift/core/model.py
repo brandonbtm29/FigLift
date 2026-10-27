@@ -27,9 +27,15 @@ def new_id() -> str:
 class Point:
     x: float  # page coordinates, points
     y: float
+    filled: bool = False  # True = not seen in the figure: bridged across a crossing or gap (Phase 2)
 
-    def to_list(self) -> list[float]:
-        return [round(self.x, 4), round(self.y, 4)]
+    def to_list(self) -> list:
+        xy = [round(self.x, 4), round(self.y, 4)]
+        return [*xy, "filled"] if self.filled else xy
+
+    @classmethod
+    def from_list(cls, v) -> Point:
+        return cls(float(v[0]), float(v[1]), len(v) > 2 and v[2] == "filled")
 
 
 @dataclass
@@ -53,7 +59,7 @@ class Series:
     @classmethod
     def from_dict(cls, d: dict) -> Series:
         return cls(name=d.get("name", "Series"), color=d.get("color", SERIES_COLORS[0]),
-                   marker=d.get("marker", "circle"), points=[Point(float(a), float(b)) for a, b in d.get("points", [])],
+                   marker=d.get("marker", "circle"), points=[Point.from_list(p) for p in d.get("points", [])],
                    method=d.get("method", MANUAL), notes=d.get("notes", ""), id=d.get("id") or new_id())
 
 
@@ -124,10 +130,14 @@ class Figure:
 
     def data(self, series: Series) -> list[tuple[float, float]]:
         """(x, y) data values for `series`, sorted by x. Empty if the figure isn't calibrated."""
+        return [(x, y) for x, y, _ in self.data_rows(series)]
+
+    def data_rows(self, series: Series) -> list[tuple[float, float, bool]]:
+        """(x, y, filled) for `series`, sorted by x; `filled` marks points bridged across a crossing."""
         if self.calibration.problem():
             return []
-        out = [self.calibration.to_data(p.x, p.y) for p in series.points]
-        return sorted(out, key=lambda xy: xy[0])
+        out = [(*self.calibration.to_data(p.x, p.y), p.filled) for p in series.points]
+        return sorted(out, key=lambda r: r[0])
 
     def to_dict(self) -> dict:
         return {"id": self.id, "page": self.page, "rect": self.rect.to_list(), "label": self.label,

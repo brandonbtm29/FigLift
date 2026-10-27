@@ -40,12 +40,16 @@ jobs:
       - run: python -m pip install -e ".[dev]"
       - run: ruff check .
       - run: pytest
-      - name: Phase 0 benchmark (simulated manual user, 0.1 pt click noise)
+      - name: Benchmarks (Phase 1 manual, Phase 2 vector + crossing lines; image set for information)
         if: runner.os == 'Linux' && matrix.python == '3.12'
         run: |
           figlift-cli bench generate bench-out
+          figlift-cli bench crossings generate cross-out
           figlift-cli bench score bench-out --noise 0.1
-          cat bench-out/report.md >> "$GITHUB_STEP_SUMMARY"
+          figlift-cli bench score-auto bench-out --method vector --calibration auto
+          figlift-cli bench score-auto cross-out --method raster
+          figlift-cli bench score-auto bench-out --method raster || echo "image set: some cases below the gate (see report)"
+          cat bench-out/report.md bench-out/report_vector_auto.md cross-out/report_raster_true.md bench-out/report_raster_true.md >> "$GITHUB_STEP_SUMMARY"
 
   secrets:
     name: Secret scan

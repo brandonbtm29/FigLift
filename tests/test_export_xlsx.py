@@ -138,6 +138,21 @@ def test_csv(tmp_path):
         export_csv(proj, proj.figures[2], tmp_path / "bad.csv")
 
 
+def test_csv_marks_filled_points(tmp_path):
+    """Filled points (bridged across a crossing, grey italics in Excel) must not pass for readings in a CSV."""
+    proj = make_project()
+    fig = proj.figures[1]
+    s = fig.series[0]
+    for p in s.points[1:3]:
+        p.filled = True
+    lines = export_csv(proj, fig, tmp_path / "f.csv").read_text(encoding="utf-8-sig").splitlines()
+    note = [ln for ln in lines if ln.startswith(f"# filled in, not read ({s.name})")]
+    rows = [i + 1 for i, (_x, _y, f) in enumerate(fig.data_rows(s)) if f]
+    assert len(note) == 1 and f"2 of {len(s.points)} points" in note[0]
+    assert note[0].endswith(f"data rows {rows[0]}-{rows[1]}" if rows[1] == rows[0] + 1 else f"{rows[0]}, {rows[1]}")
+    assert not any(ln.startswith(f"# filled in, not read ({fig.series[1].name})") for ln in lines)
+
+
 def test_sheet_name_rules():
     def fig(label):
         return Figure(page=0, rect=Rect(0, 0, 1, 1), label=label)
