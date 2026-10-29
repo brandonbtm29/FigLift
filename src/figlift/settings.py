@@ -43,6 +43,7 @@ MAX_RECENT = 10
 class Settings:
     projects_dir: str = ""            # "" = Documents/FigLift/Projects (.figlift files)
     exports_dir: str = ""             # "" = Documents/FigLift/Exports (.xlsx files)
+    examples_dir: str = ""            # "" = Documents/FigLift/Examples (ready-made .figlift projects)
     check_updates: bool = True        # look for a newer version on GitHub when the app starts
     render_scale: float = 2.0         # pixels per PDF point when a page first opens (zoom changes it)
     recent_projects: list[str] = field(default_factory=list)
@@ -60,6 +61,9 @@ class Settings:
 
     def exports_path(self) -> Path:
         return self._folder(self.exports_dir, "Exports")
+
+    def examples_path(self) -> Path:
+        return self._folder(self.examples_dir, "Examples")
 
     def add_recent(self, kind: str, path: str | Path) -> None:
         """Put `path` first in recent_projects ("project") or recent_pdfs ("pdf"), stored portably."""

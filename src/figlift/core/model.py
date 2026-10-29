@@ -47,20 +47,27 @@ class Series:
     method: str = MANUAL
     notes: str = ""
     id: str = field(default_factory=new_id)
+    # True: values are listed and exported sorted by x (a function y(x)). False: points keep their stored
+    # order (click or trace order), for curves that loop back such as hysteresis or cyclic tests.
+    sort_by_x: bool = True
 
     def sorted_points(self) -> list[Point]:
         """Points in page order along x (left to right), the natural order for a curve."""
         return sorted(self.points, key=lambda p: p.x)
 
     def to_dict(self) -> dict:
-        return {"id": self.id, "name": self.name, "color": self.color, "marker": self.marker,
-                "method": self.method, "notes": self.notes, "points": [p.to_list() for p in self.points]}
+        d = {"id": self.id, "name": self.name, "color": self.color, "marker": self.marker,
+             "method": self.method, "notes": self.notes, "points": [p.to_list() for p in self.points]}
+        if not self.sort_by_x:  # only when set, so files without loops stay as v0.2 wrote them
+            d["sort_by_x"] = False
+        return d
 
     @classmethod
     def from_dict(cls, d: dict) -> Series:
         return cls(name=d.get("name", "Series"), color=d.get("color", SERIES_COLORS[0]),
                    marker=d.get("marker", "circle"), points=[Point.from_list(p) for p in d.get("points", [])],
-                   method=d.get("method", MANUAL), notes=d.get("notes", ""), id=d.get("id") or new_id())
+                   method=d.get("method", MANUAL), notes=d.get("notes", ""), id=d.get("id") or new_id(),
+                   sort_by_x=d.get("sort_by_x", True) is not False)
 
 
 @dataclass
@@ -129,15 +136,17 @@ class Figure:
         return s
 
     def data(self, series: Series) -> list[tuple[float, float]]:
-        """(x, y) data values for `series`, sorted by x. Empty if the figure isn't calibrated."""
+        """(x, y) data values for `series`, sorted by x (or in stored order when ``series.sort_by_x`` is
+        False). Empty if the figure isn't calibrated."""
         return [(x, y) for x, y, _ in self.data_rows(series)]
 
     def data_rows(self, series: Series) -> list[tuple[float, float, bool]]:
-        """(x, y, filled) for `series`, sorted by x; `filled` marks points bridged across a crossing."""
+        """(x, y, filled) for `series`, sorted by x unless ``series.sort_by_x`` is False (then in stored
+        order: click or trace order); `filled` marks points bridged across a crossing."""
         if self.calibration.problem():
             return []
         out = [(*self.calibration.to_data(p.x, p.y), p.filled) for p in series.points]
-        return sorted(out, key=lambda r: r[0])
+        return sorted(out, key=lambda r: r[0]) if series.sort_by_x else out
 
     def to_dict(self) -> dict:
         return {"id": self.id, "page": self.page, "rect": self.rect.to_list(), "label": self.label,

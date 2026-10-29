@@ -87,8 +87,12 @@ class SettingsDialog(QDialog):
                                      "Folder for FigLift projects")
         self.exports = _FolderField(current.exports_dir, str(default.exports_path()),
                                     "Folder for Excel exports")
+        self.examples = _FolderField(current.examples_dir, str(default.examples_path()),
+                                     "Folder with example projects")
+        self.examples.setToolTip("Ready-made .figlift projects listed under File > Examples and on the start page")
         form.addRow("Projects (.figlift)", self.projects)
         form.addRow("Excel exports", self.exports)
+        form.addRow("Examples folder", self.examples)
         lay.addWidget(folders)
 
         updates = QGroupBox("Updates")
@@ -146,6 +150,7 @@ class SettingsDialog(QDialog):
         s = settings.Settings.from_dict(self._current.to_dict())
         s.projects_dir = settings.portable(self.projects.text()) if self.projects.text() else ""
         s.exports_dir = settings.portable(self.exports.text()) if self.exports.text() else ""
+        s.examples_dir = settings.portable(self.examples.text()) if self.examples.text() else ""
         s.check_updates = self.check_updates.isChecked()
         return s
 

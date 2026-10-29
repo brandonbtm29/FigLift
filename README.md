@@ -6,7 +6,7 @@ metadata sheet that records exactly where every number came from.
 
 Everything runs on your computer: no server, no account, no upload.
 
-> Status: **v0.2.0, Phase 2 (automatic extraction)**. Next: labels and multi-panel figures (see
+> Status: **v0.3.0, Phase 2 (automatic extraction) + cleanup**. Next: labels and multi-panel figures (see
 > [docs/ROADMAP.md](docs/ROADMAP.md)).
 
 ## What it does today
@@ -28,6 +28,8 @@ Everything runs on your computer: no server, no account, no upload.
 - **Export:** an `.xlsx` with one sheet per figure (data + native scatter chart, log axes kept), and a
   *Metadata* sheet: PDF, DOI link, page, box, calibration points, scales, method and an error estimate.
   CSV export for a single figure.
+- **Loops:** "Keep point order" keeps click/trace order for hysteresis and cyclic data (table, Excel, CSV).
+- **Examples:** *File > Examples* opens ready-made projects from your examples folder.
 - **Projects:** save your work as a `.figlift` file and pick it up later; a moved PDF is found again by its
   fingerprint.
 - **Update** button: checks GitHub for a newer version and updates in place.
@@ -53,6 +55,7 @@ Developers: `python -m venv .venv`, then `pip install -e ".[dev]"`, `pytest`, `r
 | Settings | `settings.json` in the settings folder (Settings dialog). A gitignored `settings_location.json` in the repo can point it at a synced folder, e.g. `~/SyncThing/FigLift/Settings`. |
 | Projects (`.figlift`) | Your projects folder (default `Documents/FigLift/Projects`) |
 | Exports (`.xlsx`, `.csv`) | Your exports folder (default `Documents/FigLift/Exports`) |
+| Example projects | Your examples folder (default `Documents/FigLift/Examples`) |
 | Error log | `%LOCALAPPDATA%\FigLift\logs` (Windows), `~/Library/Logs/FigLift` (macOS) |
 
 PDFs, projects and exports are never committed to this repo.

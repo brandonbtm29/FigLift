@@ -212,6 +212,61 @@ def test_find_series_vector_then_raster_fallback(win, paper, fakes):
     assert [c.name for c in auto.candidates] == ["Red line"]
 
 
+def test_find_series_traces_the_image_too_when_the_drawing_may_not_be_all(win, paper, fakes):
+    """Real papers: a picture with a few vector annotations on top, or symbols pasted in as pictures.
+    The drawing's result used to win alone; now the image is traced too and both groups are listed."""
+    _fig, truth = open_figure(win, paper)
+    auto = win.panel.auto
+    calls = []
+    junk = cand("Black line", "#000000", [(100, 100), (101, 100)], "vector", "line", confidence=0.35)
+    traced = [cand("Red line", "#D62728", [(100, 100), (120, 90), (140, 80)], "raster", "line")]
+    fakes("vector", find_series=lambda *a, **k: calls.append("vector") or truth_candidates(truth) + [junk],
+          image_check=lambda doc, page, rect, found: calls.append("check") or "some symbols are pictures")
+    fakes("raster", find_series=lambda *a, **k: calls.append("raster") or traced)
+    auto.find_btn.click()
+    assert auto.wait()
+    assert calls == ["vector", "check", "raster"]
+    assert [c.method for c in auto.candidates] == ["vector", "vector", "vector", "raster"]
+    assert auto.method_label.text() == "From the PDF drawing: 3 series · Traced from the image: 1 series"
+    assert not auto.table.isColumnHidden(3)
+    assert [auto.table.item(r, 3).text() for r in range(4)] == ["PDF drawing"] * 3 + ["Image"]
+    # the drawing has good series, so the traced ones wait to be ticked (and the junk isn't ticked)
+    ticked = [auto.table.item(r, 0).checkState() == Qt.CheckState.Checked for r in range(4)]
+    assert ticked == [True, True, False, False]
+    assert "some symbols are pictures" in auto.msg_label.text()
+    assert not auto.image_btn.isVisible()
+
+    # nothing usable in the drawing: the traced series are ticked
+    calls.clear()
+    fakes("vector", find_series=lambda *a, **k: [junk],
+          image_check=lambda *a: "the drawing has nothing that looks like a data series")
+    auto.find_btn.click()
+    assert auto.wait()
+    assert [auto.table.item(r, 0).checkState() == Qt.CheckState.Checked for r in range(2)] == [False, True]
+
+
+def test_trace_from_the_image_instead(win, paper, fakes):
+    _fig, truth = open_figure(win, paper)
+    auto = win.panel.auto
+    calls = []
+    fakes("vector", find_series=lambda *a, **k: calls.append("vector") or truth_candidates(truth),
+          image_check=lambda *a: calls.append("check") or "")
+    fakes("raster", find_series=lambda doc, page, rect, calibration=None: calls.append("raster") or
+          [cand("Red line", "#D62728", [(100, 100), (120, 90), (140, 80)], "raster", "line")])
+    auto.find_btn.click()
+    assert auto.wait()
+    assert calls == ["vector", "check"]                      # a clean vector result stands alone
+    assert auto.method_label.text().startswith("Read from the PDF's drawing")
+    assert auto.table.isColumnHidden(3)
+    assert not auto.image_btn.isHidden()
+    auto.image_btn.click()
+    assert auto.wait()
+    assert calls == ["vector", "check", "raster"]
+    assert [c.name for c in auto.candidates] == ["Red line"]   # replaces the drawing's list
+    assert auto.method_label.text().startswith("Traced from the image")
+    assert auto.image_btn.isHidden()
+
+
 # ---------------------------------------------------------------------- trace tool
 def test_trace_tool_click_traces_clicked_colour(win, paper, fakes):
     fig, truth = open_figure(win, paper)

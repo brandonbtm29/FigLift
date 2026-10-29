@@ -24,6 +24,9 @@ How it decides
   linear one. Every label is used to check the fit; the residual sets the confidence.
 * **Offset text.** A lone ``×10^3`` near the end of an axis (matplotlib's scientific offset) multiplies
   that axis's labels.
+* **Plausibility.** Numbers in running text can line up by chance ("in 2015 ... 2016"), so a proposal
+  needs three labels per axis, or two that each have a tick mark; an axis without any tick marks or
+  axis line must also meet the other one like the axes of one plot. Otherwise there is no proposal.
 
 Labels drawn as outlines (glyph paths rather than text, as some journals do) can't be read here; the
 function then returns ``None`` and the user calibrates by hand (Phase 4 adds OCR).
@@ -265,6 +268,8 @@ def _numeric_tokens(tokens: list[_Token]) -> tuple[list[_Token], list[_Token]]:
         if _offset_multiplier(t.text) is not None:
             offsets.append(t)
             continue
+        if t.text.rstrip().endswith(","):
+            continue  # "2016," is a number in a sentence, never a tick label
         v = parse_number(t.text, decimal_comma)
         if v is None:
             continue
@@ -301,6 +306,12 @@ class _Axis:
     ticks: list[tuple[float, float]] = field(default_factory=list)  # tick position per label
     has_tick: list[bool] = field(default_factory=list)
     multiplier: float = 1.0
+    axis_line: float | None = None   # page y (x-axis) or x (y-axis) of the drawn axis line, if found
+
+    @property
+    def drawn(self) -> bool:
+        """Is there drawing to back the labels up: tick marks on at least two of them, or an axis line?"""
+        return sum(self.has_tick) >= 2 or self.axis_line is not None
 
     def values(self) -> np.ndarray:
         return np.array([t.value * self.multiplier for t in self.labels], dtype=float)
@@ -446,8 +457,58 @@ class _Seg:
         return math.hypot(self.x1 - self.x0, self.y1 - self.y0)
 
 
+def _thin_rect_seg(x0: float, y0: float, x1: float, y1: float) -> list[_Seg]:
+    """A rectangle as drawing: a thin one (under 1.5 pt across) is a line along its long side, through
+    its middle (how Mathematica, Illustrator and Nature draw tick marks and axis lines); a bigger one is
+    its four sides."""
+    w, h = x1 - x0, y1 - y0
+    if min(w, h) < 1.5 and max(w, h) >= 1.15 * min(w, h):
+        if w >= h:
+            return [_Seg(x0, (y0 + y1) / 2, x1, (y0 + y1) / 2)]
+        return [_Seg((x0 + x1) / 2, y0, (x0 + x1) / 2, y1)]
+    if min(w, h) < 1.5:
+        return []                       # a dot
+    return [_Seg(x0, y0, x1, y0), _Seg(x0, y1, x1, y1), _Seg(x0, y0, x0, y1), _Seg(x1, y0, x1, y1)]
+
+
+def _midlines(edges: list[_Seg]) -> tuple[list[_Seg], list[_Seg]]:
+    """Pair the parallel edges of a filled outline that lie under 1.5 pt apart and overlap (the two sides
+    of a thin bar or of an L-shaped pair of axes): (their middle lines, the unpaired edges)."""
+    mids: list[_Seg] = []
+    used: set[int] = set()
+    for horiz in (True, False):
+        es = [(k, e) for k, e in enumerate(edges) if (e.horizontal if horiz else e.vertical)]
+        for i, (ki, a) in enumerate(es):
+            if ki in used:
+                continue
+            ca = (a.y0 + a.y1) / 2 if horiz else (a.x0 + a.x1) / 2
+            alo, ahi = (min(a.x0, a.x1), max(a.x0, a.x1)) if horiz else (min(a.y0, a.y1), max(a.y0, a.y1))
+            best = None
+            for kj, b in es[i + 1:]:
+                if kj in used:
+                    continue
+                cb = (b.y0 + b.y1) / 2 if horiz else (b.x0 + b.x1) / 2
+                blo, bhi = (min(b.x0, b.x1), max(b.x0, b.x1)) if horiz else (min(b.y0, b.y1), max(b.y0, b.y1))
+                overlap = min(ahi, bhi) - max(alo, blo)
+                if 0.05 < abs(ca - cb) < 1.5 and overlap > 0.5 * min(ahi - alo, bhi - blo):
+                    if best is None or abs(ca - cb) < best[0]:
+                        best = (abs(ca - cb), kj, cb, min(alo, blo), max(ahi, bhi))
+            if best is not None:
+                _, kj, cb, lo, hi = best
+                c = (ca + cb) / 2
+                mids.append(_Seg(lo, c, hi, c) if horiz else _Seg(c, lo, c, hi))
+                used.update((ki, kj))
+    return mids, [e for k, e in enumerate(edges) if k not in used]
+
+
 def _segments(doc, page: int, rect) -> list[_Seg]:
-    """Straight, axis-parallel line pieces (ticks, axis lines, grid lines) in `rect`, page coordinates."""
+    """Straight, axis-parallel line pieces (ticks, axis lines, grid lines) in `rect`, page coordinates.
+
+    Stroked paths give their segments. Filled shapes give their middle lines: a thin rectangle (drawn as
+    a rectangle or as four lines) is the line along its middle, an L-shaped outline round two axes is the
+    two axis lines; edges of a filled shape that pair with nothing are kept only when longer than 3 pt
+    (the border of a filled panel), never the short ends of a bar.
+    """
     pg = doc._doc[page]
     m = pg.rotation_matrix
     r = pymupdf.Rect(*rect)
@@ -456,24 +517,23 @@ def _segments(doc, page: int, rect) -> list[_Seg]:
     for d in pg.get_drawings():
         if d.get("color") is None and d.get("fill") is None:
             continue
+        dr = pymupdf.Rect(d["rect"]) * m      # (zero height for a horizontal line: no Rect.intersects)
+        if dr.x1 < r.x0 or dr.x0 > r.x1 or dr.y1 < r.y0 or dr.y0 > r.y1:
+            continue
+        filled_only = d.get("color") is None
+        segs: list[_Seg] = []
+        edges: list[_Seg] = []          # sides of a filled-only outline
         for it in d["items"]:
             if it[0] == "l":
                 a, b = it[1] * m, it[2] * m
-                s = _Seg(a.x, a.y, b.x, b.y)
+                (edges if filled_only else segs).append(_Seg(a.x, a.y, b.x, b.y))
             elif it[0] == "re":
                 q = pymupdf.Rect(it[1]) * m
-                # a thin filled rectangle is how some programs draw tick marks and axis lines
-                if q.width < 1.5 and q.height > 0:
-                    s = _Seg((q.x0 + q.x1) / 2, q.y0, (q.x0 + q.x1) / 2, q.y1)
-                elif q.height < 1.5 and q.width > 0:
-                    s = _Seg(q.x0, (q.y0 + q.y1) / 2, q.x1, (q.y0 + q.y1) / 2)
-                else:
-                    for s in (_Seg(q.x0, q.y0, q.x1, q.y0), _Seg(q.x0, q.y1, q.x1, q.y1),
-                              _Seg(q.x0, q.y0, q.x0, q.y1), _Seg(q.x1, q.y0, q.x1, q.y1)):
-                        out.append(s)
-                    continue
-            else:
-                continue
+                segs += _thin_rect_seg(q.x0, q.y0, q.x1, q.y1)
+        if edges:
+            mids, rest = _midlines([e for e in edges if e.vertical or e.horizontal])
+            segs += mids + [e for e in rest if e.length > 3.0]
+        for s in segs:
             if s.length < 0.3 or not (s.vertical or s.horizontal):
                 continue
             if not (r.contains(pymupdf.Point(s.x0, s.y0)) or r.contains(pymupdf.Point(s.x1, s.y1))):
@@ -572,6 +632,7 @@ def _x_ticks(ax: _Axis, segs: list[_Seg]) -> None:
             ends[x] = (ylo, yhi)
         cands.append(c)
     picks, line = _pick_ticks(ax, [t.cx for t in labels], cands, 0.08)
+    ax.axis_line = axis_y
     ax.ticks, ax.has_tick = [], []
     for x, xl in zip(picks, line):
         if x is not None:
@@ -620,6 +681,7 @@ def _y_ticks(ax: _Axis, segs: list[_Seg]) -> None:
             ends[y] = (xlo, xhi)
         cands.append(c)
     picks, line = _pick_ticks(ax, [t.cy for t in labels], cands, 0.25)
+    ax.axis_line = axis_x
     ax.ticks, ax.has_tick = [], []
     for y, yl in zip(picks, line):
         if y is not None:
@@ -632,6 +694,36 @@ def _y_ticks(ax: _Axis, segs: list[_Seg]) -> None:
             ax.has_tick.append(False)
 
 
+# ---------------------------------------------------------------------- plausibility
+MAX_PAIRS = 12        # row/column pairs tried, best score first, before giving up
+
+
+def _plausible(xa: _Axis, ya: _Axis) -> bool:
+    """Do the chosen label row and column look like the axes of a plot, not numbers in running text?
+
+    * An axis read from only two labels needs a tick mark under each: two numbers alone (a year and a
+      page number, say) always "fit" a straight line.
+    * Three or more labels already have to be evenly spaced for their values (linear or log fit). When
+      an axis has no drawing behind it (no tick marks, no axis line: an image plot with text labels, or
+      a table), the row and the column must also meet like the two axes of one plot: the x labels just
+      below the lowest y label, starting just right of the y labels.
+    """
+    for ax in (xa, ya):
+        if len(ax.labels) < 2:
+            return False
+        if len(ax.labels) == 2 and not all(ax.has_tick):
+            return False
+    if xa.drawn and ya.drawn:
+        return True
+    h = float(np.median([t.h for t in (*xa.labels, *ya.labels)]))
+    step_x = float(np.median(np.diff([t.cx for t in xa.labels])))
+    step_y = float(np.median(-np.diff([t.cy for t in ya.labels])))
+    x_top = min(t.cy for t in xa.labels)
+    gap_v = x_top - ya.labels[0].cy                       # lowest y label down to the x labels
+    gap_h = xa.labels[0].x0 - max(t.x1 for t in ya.labels)  # y labels across to the first x label
+    return -h <= gap_v <= 1.2 * abs(step_y) + 3 * h and -h <= gap_h <= 1.2 * abs(step_x) + 3 * h
+
+
 # ---------------------------------------------------------------------- public
 def _fmt(v: float) -> str:
     return f"{v:g}"
@@ -641,7 +733,9 @@ def propose_calibration(doc, page: int, rect) -> AxisProposal | None:
     """Propose a calibration for the vector figure inside `rect` (x0, y0, x1, y1, page points).
 
     Returns ``None`` when no x-axis row and y-axis column of numeric tick labels can be found (labels
-    drawn as outlines, image figures, a box without axes). See the module docstring for the method.
+    drawn as outlines, image figures, a box without axes), or when the numbers found don't look like the
+    axes of a plot (a box around body text, a table; see :func:`_plausible`). See the module docstring
+    for the method.
     """
     if hasattr(rect, "x0"):
         rect = (rect.x0, rect.y0, rect.x1, rect.y1)
@@ -655,7 +749,7 @@ def propose_calibration(doc, page: int, rect) -> AxisProposal | None:
     if not rows or not cols:
         return None
 
-    best = None
+    pairs = []
     for rw in rows:
         r_left = rw.labels[0].cx
         r_cy = sum(t.cy for t in rw.labels) / len(rw.labels)
@@ -672,27 +766,30 @@ def propose_calibration(doc, page: int, rect) -> AxisProposal | None:
             # the two axes should meet: y column's bottom near the x row, x row's left near the column
             gap = max(0.0, r_cy - c_bottom) + max(0.0, r_left - c_right)
             span = max(rw.labels[-1].cx - r_left, c_bottom - cl.labels[-1].cy, 1.0)
-            score = _axis_score(rw) + _axis_score(cl) - 2.0 * gap / span
-            if best is None or score > best[0]:
-                best = (score, rw, cl)
-    if best is None:
+            pairs.append((_axis_score(rw) + _axis_score(cl) - 2.0 * gap / span, len(pairs), rw, cl))
+    if not pairs:
         return None
-    _, xa, ya = best
 
-    # matplotlib's "×10^n" offset text near the end of an axis multiplies its labels
-    for o in offsets:
-        mult = _offset_multiplier(o.text)
-        x_end = (xa.labels[-1].cx, xa.labels[-1].cy)
-        y_end = (max(t.x1 for t in ya.labels), ya.labels[-1].cy)
-        dx = math.hypot(o.cx - x_end[0], o.cy - x_end[1])
-        dy = math.hypot(o.x0 - y_end[0], o.cy - y_end[1])
-        target = xa if dx < dy else ya
-        if min(dx, dy) < 80:
-            target.multiplier = mult
-
+    # the best-scoring row and column that also look like the axes of a plot (see _plausible)
     segs = _segments(doc, page, rect)
-    _x_ticks(xa, segs)
-    _y_ticks(ya, segs)
+    for _score, _k, xa, ya in sorted(pairs, key=lambda p: (-p[0], p[1]))[:MAX_PAIRS]:
+        # matplotlib's "×10^n" offset text near the end of an axis multiplies its labels
+        xa.multiplier = ya.multiplier = 1.0
+        for o in offsets:
+            mult = _offset_multiplier(o.text)
+            x_end = (xa.labels[-1].cx, xa.labels[-1].cy)
+            y_end = (max(t.x1 for t in ya.labels), ya.labels[-1].cy)
+            dx = math.hypot(o.cx - x_end[0], o.cy - x_end[1])
+            dy = math.hypot(o.x0 - y_end[0], o.cy - y_end[1])
+            target = xa if dx < dy else ya
+            if min(dx, dy) < 80:
+                target.multiplier = mult
+        _x_ticks(xa, segs)
+        _y_ticks(ya, segs)
+        if _plausible(xa, ya):
+            break
+    else:
+        return None
 
     notes, conf = [], 1.0
     axes_out = {}

@@ -3,7 +3,11 @@
 - **Read axes from the PDF**: tick labels of vector figures become a proposed calibration, shown on the
   page as dashed X1..Y2 markers until the user applies (one undo step) or discards it.
 - **Find series**: the PDF's drawing is read first (vector figures); if that finds nothing (an image
-  figure) the rendered image is traced instead.
+  figure) the rendered image is traced instead. When the drawing's result may not be all there is (the
+  plot is partly a picture, its symbols are pictures, or nothing found looks like data: see
+  ``extract.vector.image_check``) the image is traced too and both groups are listed, marked "From the
+  PDF drawing" / "Traced from the image". "Trace from the image instead" replaces a drawing-only list
+  with the image tracer's result.
 - **Trace a curve**: a page mode; a click on a curve picks up its colour and traces that one series.
   Kind, colour tolerance and point spacing are set here; "Find colours" offers the figure's main colours
   as swatches to trace directly.
@@ -45,7 +49,7 @@ from PySide6.QtWidgets import (
 
 from ..core.calibration import LOG, Calibration
 from ..core.model import MANUAL, Figure
-from .editor import Editor, format_value
+from .editor import Editor, commit_open_editor, format_value
 from .page_view import Preview
 from .workers import ExtractionRunner, Job, load_extractor
 
@@ -56,6 +60,8 @@ BAD_COLOR = "#c62828"
 GREY = "#5f6368"
 VECTOR, RASTER = "vector", "raster"     # same strings as extract.base (not imported: it's optional)
 METHOD_TEXT = {VECTOR: "Read from the PDF's drawing", RASTER: "Traced from the image", MANUAL: "Clicked by hand"}
+GROUP_TEXT = {VECTOR: "From the PDF drawing", RASTER: "Traced from the image"}
+FROM_TEXT = {VECTOR: "PDF drawing", RASTER: "Image"}
 KINDS = [("Auto", "auto"), ("Line", "line"), ("Markers", "markers")]
 IMAGE_AXES = ("This figure is an image; set the axes with Calibrate (automatic reading of image axes "
               "comes later).")
@@ -186,6 +192,13 @@ class AutoPanel(QWidget):
         row.addWidget(self.trace_btn)
         row.addStretch(1)
         lay.addLayout(row)
+        self.image_btn = QPushButton("Trace from the image instead")
+        self.image_btn.setToolTip("Trace the figure's colours in the rendered image instead of reading the "
+                                  "PDF's drawing (when the drawing gave only tick marks, annotations or "
+                                  "broken pieces)")
+        self.image_btn.clicked.connect(self.find_series_in_image)
+        self.image_btn.setVisible(False)
+        lay.addWidget(self.image_btn, 0, Qt.AlignmentFlag.AlignLeft)
 
         form = QFormLayout()
         form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
@@ -263,13 +276,15 @@ class AutoPanel(QWidget):
         self.method_label = QLabel()
         self.method_label.setStyleSheet("font-weight:600")
         lay.addWidget(self.method_label)
-        self.table = QTableWidget(0, 3)
-        self.table.setHorizontalHeaderLabels(["Found (tick to add)", "Kind", "Points"])
+        self.table = QTableWidget(0, 4)
+        self.table.setHorizontalHeaderLabels(["Found (tick to add)", "Kind", "Points", "From"])
         self.table.verticalHeader().setVisible(False)
         hh = self.table.horizontalHeader()
         hh.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         hh.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         hh.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        hh.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        self.table.setColumnHidden(3, True)
         self.table.verticalHeader().setDefaultSectionSize(24)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -407,7 +422,7 @@ class AutoPanel(QWidget):
         if busy:
             self.busy_label.setText(JOB_BUSY.get(self._jobs[-1].kind, "Working…"))
         has_doc = self.figure is not None
-        for b in (self.read_axes_btn, self.find_btn, self.colors_btn):
+        for b in (self.read_axes_btn, self.find_btn, self.colors_btn, self.image_btn):
             b.setEnabled(has_doc and not busy)
 
     def _refresh_proposal(self) -> None:
@@ -466,8 +481,9 @@ class AutoPanel(QWidget):
                 n, k = len(c.points), int(getattr(c, "n_filled", 0) or 0)
                 pts = QTableWidgetItem(f"{n} · {k} filled" if k else str(n))
                 pts.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                src = QTableWidgetItem(FROM_TEXT.get(getattr(c, "method", ""), ""))
                 tip = self._tooltip(c)
-                for col, item in enumerate((name, kind, pts)):
+                for col, item in enumerate((name, kind, pts, src)):
                     if col:
                         item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
                         item.setForeground(QBrush(QColor("#3c4043")))
@@ -475,6 +491,8 @@ class AutoPanel(QWidget):
                     t.setItem(row, col, item)
         finally:
             self._updating = False
+        methods = {getattr(f.candidate, "method", "") for f in found}
+        self.table.setColumnHidden(3, len(methods) < 2)
         if st is None or not found:
             self.method_label.setText("")
         else:
@@ -500,6 +518,8 @@ class AutoPanel(QWidget):
     def _refresh_buttons(self) -> None:
         st = self.state()
         found = st.found if st else []
+        drawing_only = all(getattr(f.candidate, "method", "") == VECTOR for f in found)
+        self.image_btn.setVisible(bool(found) and drawing_only)
         self.accept_btn.setEnabled(any(f.checked for f in found))
         self.discard_btn.setEnabled(bool(found))
         n = sum(f.checked for f in found)
@@ -565,6 +585,10 @@ class AutoPanel(QWidget):
             item.setText(f.candidate.name)
             self._updating = False
         self._refresh_buttons()
+
+    def commit_pending_edits(self) -> None:
+        """Keep a candidate name still being typed in the list (see FigurePanel.commit_pending_edits)."""
+        commit_open_editor(self.table)
 
     def set_checked(self, row: int, checked: bool) -> None:
         item = self.table.item(row, 0)
@@ -654,16 +678,37 @@ class AutoPanel(QWidget):
         page, rect, cal = fig.page, tuple(fig.rect.normalized().to_list()), self._calibration(fig)
 
         def run(doc):
+            # -> ([(method, candidates), ...], why the image was traced too or "")
             try:
                 vector = load_extractor("vector")
             except ImportError:
                 vector = None
+            found, reason = [], ""
             if vector is not None:
                 found = list(vector.find_series(doc, page, rect, calibration=cal) or [])
-                if found:
-                    return VECTOR, found
+                check = getattr(vector, "image_check", None)
+                if found and check is not None:
+                    reason = check(doc, page, rect, found) or ""
+                if found and not reason:
+                    return [(VECTOR, found)], ""
             raster = load_extractor("raster")
-            return RASTER, list(raster.find_series(doc, page, rect, calibration=cal) or [])
+            traced = list(raster.find_series(doc, page, rect, calibration=cal) or [])
+            if not found:
+                return [(RASTER, traced)], ""
+            return [(VECTOR, found), (RASTER, traced)], reason
+
+        self._start("series", run)
+
+    def find_series_in_image(self) -> None:
+        """Trace the rendered image instead of reading the drawing (replaces the list)."""
+        fig = self.figure
+        if fig is None:
+            return
+        page, rect, cal = fig.page, tuple(fig.rect.normalized().to_list()), self._calibration(fig)
+
+        def run(doc):
+            raster = load_extractor("raster")
+            return [(RASTER, list(raster.find_series(doc, page, rect, calibration=cal) or []))], ""
 
         self._start("series", run)
 
@@ -759,18 +804,39 @@ class AutoPanel(QWidget):
 
     def _series_done(self, fig: Figure, job: Job) -> None:
         st = self.state(fig)
-        method, found = job.result
-        for c in found:
-            _check_candidate(c)
-        st.found = [Found(c, checked=float(getattr(c, "confidence", 1.0) or 0.0) >= 0.5) for c in found]
+        groups, reason = job.result
+        groups = [(method, list(cands)) for method, cands in groups]
+        for _method, cands in groups:
+            for c in cands:
+                _check_candidate(c)
+
+        def good(c) -> bool:
+            return float(getattr(c, "confidence", 1.0) or 0.0) >= 0.5
+
+        found = [c for _m, cands in groups for c in cands]
+        both = len(groups) > 1 and all(cands for _m, cands in groups)
+        # with both groups, the image's candidates are ticked only when the drawing gave nothing good
+        drawing_good = both and any(good(c) for c in groups[0][1])
+        st.found = [Found(c, checked=good(c) and not (both and method == RASTER and drawing_good))
+                    for method, cands in groups for c in cands]
         self._highlight = -1
-        st.method_text = METHOD_TEXT.get(method, "")
-        if found:
-            st.method_text = f"{st.method_text}: {len(found)} series"
+        if both:
+            st.method_text = " · ".join(f"{GROUP_TEXT.get(m, m)}: {len(cands)} series"
+                                        for m, cands in groups)
+        elif found:
+            method = next(m for m, cands in groups if cands)
+            st.method_text = f"{METHOD_TEXT.get(method, '')}: {len(found)} series"
+        else:
+            st.method_text = ""
+        if both:
+            self._say(f"The image was traced too ({_esc(reason)}): the list holds both, marked in the "
+                      "<i>From</i> column. Tick what you need from either group, then add it.")
+            self.message.emit(f"Found {len(found)} series (from the PDF drawing and traced from the image).")
+        elif found:
+            method = next(m for m, cands in groups if cands)
             self._say("Hover over a row to see it on the page. Untick what isn't data, then add the rest.")
             self.message.emit(f"Found {len(found)} series ({METHOD_TEXT.get(method, method).lower()}).")
         else:
-            st.method_text = ""
             self._say("No series found. Try <b>Trace a curve</b> and click on one.")
         self._refresh_table()
 
@@ -827,6 +893,7 @@ class AutoPanel(QWidget):
 
     def accept_selected(self) -> list:
         """Add the ticked candidates to the figure as series (one undo step). Returns the new series."""
+        self.commit_pending_edits()
         fig, st = self.figure, self.state()
         if fig is None or st is None:
             return []

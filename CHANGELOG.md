@@ -8,6 +8,45 @@ Versions follow [semantic versioning](https://semver.org): **MAJOR.MINOR.PATCH**
 
 Each release is tagged `vX.Y.Z` on GitHub; the app's **Update** button only sees those tags.
 
+## 0.3.0 - 2026-10-29
+
+A cleanup release: the known issues from 0.1 and 0.2, plus problems found by running FigLift on eight papers
+picked at random from your EndNote library. It's numbered 0.3.0 rather than 0.2.1 because it also adds a few
+small features (by the rule above, new features go up a MINOR number).
+
+### Added
+- **Examples:** *File > Examples* and an Examples list on the start page open ready-made projects from the
+  examples folder (Settings > Examples folder; yours is `SyncThing/FigLift/Examples`, with eight papers from
+  your EndNote library and a README).
+- **Keep point order (loops):** a checkbox under the series list (also in its right-click menu). For hysteresis
+  or cyclic data, the table, Copy data, CSV and Excel keep the order the points were clicked or traced, and
+  the Excel chart joins them with a line. Ctrl+click inserts a new point next to the nearest one.
+- **Image fallback in Find series:** when a figure is partly a picture, or the PDF drawing has nothing usable,
+  the image tracer runs too; both groups are listed with where they came from. "Trace from the image instead"
+  does it on demand.
+
+### Fixed
+- **Markers with error bars were thrown away** (Excel figures whose error bars start at the marker centre).
+  The markers are kept and the error bars recognised.
+- Tick marks drawn as small filled shapes no longer appear as "square markers"; error bars no longer appear
+  as lines; dotted lines drawn dot by dot become one dotted line instead of hundreds of "diamond markers".
+- Lines drawn as thin filled outlines (common in Nature figures) are read along their centre.
+- **Captions** are found correctly in more papers: body text starting "Fig. 1 shows…" is no longer taken for
+  the caption, panels get their own figure's caption, and soft hyphens and line breaks are cleaned up.
+- Tick positions are found more precisely when tick marks are small filled shapes.
+- **Read axes** no longer proposes nonsense from numbers in body text (e.g. a year read as a tick label).
+- **Filled points now sit exactly on the straight line** between the nearest clear points, as promised, and
+  traced lines no longer step backwards in x by a few points.
+- **Undo while calibrating** puts the Calibrate tool back on the right step (X1, X2, Y1, Y2).
+- A name or value still being typed in a table cell is now kept when you save, export, close or open another
+  file.
+- CSV files can't be misread by Excel as formulas (text starting with =, +, - or @ gets an apostrophe).
+
+### Still open
+- Image tracing: a data point with a label next to it can be mistaken for a legend sample; two similar blues
+  can merge; a plot without a closed frame can be missed.
+- Excel charts with an outer chart border can be mistaken for an inset.
+
 ## 0.2.0 - 2026-10-27
 
 Phase 2 of the roadmap: FigLift can now find the data by itself. Everything it finds is shown dashed on

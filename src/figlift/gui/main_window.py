@@ -12,6 +12,7 @@ scripts can run them without dialogs.
 from __future__ import annotations
 
 import html
+import json
 import logging
 import math
 import os
@@ -296,9 +297,35 @@ def _safe_filename(text: str) -> str:
     return re.sub(r'[\\/:*?"<>|]+', "_", text).strip(" .") or "figure"
 
 
+# ====================================================================== examples
+EXAMPLE_NOTE_MAX_BYTES = 2_000_000   # read a project's notes for its tooltip only if the file is this small
+
+
+def list_examples(folder: Path) -> list[tuple[Path, str]]:
+    """The ``.figlift`` projects in the examples folder (not its subfolders), sorted by name, each with a
+    short description: the first line of the project's notes, or "" when it has none or can't be read."""
+    try:
+        files = [p for p in Path(folder).expanduser().iterdir()
+                 if p.suffix.lower() == PROJECT_EXT and p.is_file() and not p.name.startswith(".")]
+    except OSError:
+        return []
+    out = []
+    for p in sorted(files, key=lambda p: p.stem.casefold()):
+        note = ""
+        try:
+            if p.stat().st_size <= EXAMPLE_NOTE_MAX_BYTES:
+                data = json.loads(p.read_text(encoding="utf-8"))
+                notes = data.get("notes", "") if isinstance(data, dict) else ""
+                note = next((ln.strip() for ln in str(notes or "").splitlines() if ln.strip()), "")
+        except (OSError, ValueError):
+            note = ""
+        out.append((p, note))
+    return out
+
+
 # ====================================================================== welcome screen
 class WelcomePage(QWidget):
-    """Shown while no PDF is open: what to do, and the recent files."""
+    """Shown while no PDF is open: what to do, the recent files and the example projects."""
 
     def __init__(self, window: MainWindow):
         super().__init__()
@@ -342,9 +369,21 @@ class WelcomePage(QWidget):
         self._recent_paths: list[Path] = []
         box.addSpacing(14)
         box.addWidget(self.recent)
+        self.examples = QLabel()
+        self.examples.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        self.examples.setTextFormat(Qt.TextFormat.RichText)
+        self.examples.setWordWrap(True)
+        self.examples.linkActivated.connect(self._open_example)
+        self._example_paths: list[Path] = []
+        box.addSpacing(6)
+        box.addWidget(self.examples)
         outer.addLayout(box)
         outer.addStretch(3)
         self.refresh()
+
+    def showEvent(self, ev):
+        self.refresh()  # examples may have arrived meanwhile (synced folder)
+        super().showEvent(ev)
 
     def refresh(self):
         s = self.window_.settings
@@ -358,6 +397,17 @@ class WelcomePage(QWidget):
                 entries.append(f"<a href='{len(self._recent_paths)}'>{html.escape(full.name)}</a>")
                 self._recent_paths.append(full)
         self.recent.setText("<b>Recent</b><br>" + "<br>".join(entries) if entries else "")
+        self._example_paths = []
+        lines = []
+        for p, note in list_examples(s.examples_path()):
+            text = f"<a href='{len(self._example_paths)}'>{html.escape(p.stem)}</a>"
+            if note:
+                short = note if len(note) <= 70 else note[:69].rstrip() + "…"
+                text += f" <span style='color:#80868b'>– {html.escape(short)}</span>"
+            lines.append(text)
+            self._example_paths.append(p)
+        self.examples.setText("<b>Examples</b><br>" + "<br>".join(lines) if lines else "")
+        self.examples.setVisible(bool(lines))
 
     def _open_recent(self, href: str) -> None:
         try:
@@ -365,6 +415,13 @@ class WelcomePage(QWidget):
         except (ValueError, IndexError):
             return
         self.window_.open_path(path)
+
+    def _open_example(self, href: str) -> None:
+        try:
+            path = self._example_paths[int(href)]
+        except (ValueError, IndexError):
+            return
+        self.window_.open_project(path)
 
 
 # ====================================================================== main window
@@ -519,6 +576,9 @@ class MainWindow(QMainWindow):
         m.addAction(self.act_open_project)
         self.recent_menu = m.addMenu("Recent")
         self.recent_menu.aboutToShow.connect(self._fill_recent_menu)
+        self.examples_menu = m.addMenu("Examples")
+        self.examples_menu.setToolTipsVisible(True)
+        self.examples_menu.aboutToShow.connect(self._fill_examples_menu)
         m.addSeparator()
         m.addAction(self.act_save)
         m.addAction(self.act_save_as)
@@ -724,7 +784,7 @@ class MainWindow(QMainWindow):
         if fig.page != self.view.page:
             self.view.fit_figure(fig)
         self.view.set_mode(Mode.CALIBRATE)
-        self.view.tool.step = 0  # type: ignore[attr-defined]
+        self.view.tool.start_over()  # type: ignore[attr-defined]
         self.view.refresh_hint()
 
     def delete_selected(self):
@@ -1092,6 +1152,22 @@ class MainWindow(QMainWindow):
             return
         m.addSeparator()
         m.addAction("Clear recent files", self._clear_recent)
+
+    def _fill_examples_menu(self):
+        """The example projects in the examples folder (Settings), read again each time the menu opens."""
+        m = self.examples_menu
+        m.clear()
+        folder = self.settings.examples_path()
+        found = list_examples(folder)
+        for p, note in found:
+            a = m.addAction(p.stem)
+            a.setToolTip(note or str(p))
+            a.setStatusTip(str(p))
+            a.triggered.connect(lambda _c=False, f=p: self.open_project(f))
+        if not found:
+            a = m.addAction("(no examples)")
+            a.setEnabled(False)
+            a.setToolTip(f"Put example .figlift projects in {folder} (Settings > Examples folder).")
 
     def _clear_recent(self):
         self.settings.recent_projects = []

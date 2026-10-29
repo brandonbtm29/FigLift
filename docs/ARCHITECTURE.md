@@ -84,3 +84,13 @@ Notes: `raster.dominant_colors` returns `ColorShare(color, fraction)` with `.is_
 
 Filled points (`Point.filled`) are stored in projects as `[x, y, "filled"]`, drawn hollow on the figure,
 and exported in grey italics with a count on the Metadata sheet: they are an interpolation, not a reading.
+
+## v0.3.0 additions
+- `Series.sort_by_x` (default True; stored only when False): when False, `Figure.data()/data_rows()`, the
+  data table, Copy data, CSV and Excel keep stored order (loops, hysteresis); the Excel chart joins points.
+- `Settings.examples_dir` / `examples_path()`: File > Examples and the start page list `*.figlift` there.
+- Find series (gui/auto_panel.py) also runs the image tracer when the box is partly an embedded image, the
+  symbols are images, or the vector result has nothing usable; groups are labelled by origin.
+- Vector extraction recognises Excel-style error bars that start at marker centres, filled tick shapes,
+  dotted lines drawn dot by dot, and lines drawn as filled outlines (centreline). `caption_for` prefers real
+  caption blocks over body text and the caption of the figure that contains a panel box.

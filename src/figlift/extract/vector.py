@@ -10,15 +10,25 @@ What is thrown away
 * anything hidden by the PDF's clip regions (the part of a curve running past the axes), and anything
   whose centre is outside the plot area (tick labels and titles drawn as outlines, neighbouring panels);
 * the axes frame (spines), tick marks, grid lines and long straight lines parallel to an axis (reference
-  lines such as a marked gel point);
+  lines such as a marked gel point), also when drawn as thin filled rectangles or outlined strokes, and
+  zero-length ticks (a dot on the axis line);
 * white or background fills;
 * the legend: a framed box holding text (with its sample lines and symbols), or, without a frame, the
   short line and/or symbol right before a text line. The legend text becomes the series **name**,
   matched by drawing style (or by colour when the style differs slightly);
 * text drawn as outlines (glyph shapes) inside the plot, tables of fit results, annotation arrows,
   brackets and call-out circles, and inset plots (smaller axes inside the plot area);
-* error bars (bars through a marker in its colour or grey, with or without caps): noted on the series,
-  not extracted yet.
+* error bars (bars through a marker, or starting at its centre as Excel draws them, in its colour or
+  grey, with or without caps): noted on the series, not extracted yet. A symbol is never taken for a cap.
+
+Lines drawn as filled shapes
+----------------------------
+* an **outlined stroke** (a line drawn as the thin filled outline of its stroke: Illustrator's "outline
+  stroke", Nature figures) is read along its centreline (``_outline_centreline``); one running past the
+  axes is cut at the clip edge;
+* a **dotted line** drawn as a row of tiny filled dots (Mathematica) becomes one line through the dot
+  centres, named "dotted";
+* repeated identical outlines scattered over the plot (square rings) are symbols, not text.
 
 What is kept
 ------------
@@ -27,11 +37,11 @@ Everything else is grouped by drawing style (stroke colour, fill colour, line wi
 * **lines**: consecutive path pieces are joined into polylines; Bézier curves are sampled at a few
   points; vertices are returned left to right. Same-style curves that overlap in x (stacked spectra)
   stay separate series; pieces that follow one another (a dashed line drawn dash by dash) are joined.
-* **markers**: small closed shapes (or the crossing strokes of x and +), one point per symbol, at the
-  centre of the symbol's bounding box, which is the data point for symmetric symbols and matplotlib's
-  triangles; equilateral triangles (Origin, Excel) use their centroid. A filled symbol whose outline is
-  drawn as a second path (Origin) is merged with it. The shape is mapped to the closest of FigLift's
-  markers (circle, square, triangle, diamond, x, plus).
+* **markers**: small closed shapes (or the crossing strokes or filled bars of x, + and *), one point per
+  symbol, at the centre of the symbol's bounding box, which is the data point for symmetric symbols and
+  matplotlib's triangles; equilateral triangles (Origin, Excel) use their centroid. A filled symbol whose
+  outline is drawn as a second path (Origin) is merged with it. The shape is mapped to the closest of
+  FigLift's markers (circle, square, triangle, diamond, x, plus).
 * a line whose vertices are the marker centres of a same-colour marker series (a "line + symbol" plot),
   or that stops at each symbol's edge, is folded into that marker series.
 
@@ -53,6 +63,7 @@ from .axes import parse_number
 from .base import LINE, MARKERS, VECTOR, Candidate
 
 _EPS = 1e-3
+DOTTED = "dotted"                       # dash style given to dotted lines drawn as separate dots
 
 
 # ---------------------------------------------------------------------- reading paths
@@ -72,6 +83,9 @@ class _Piece:
     is_rect: bool = False
     n_items: int = 1                    # path items in the whole drawing (glyph outlines have many)
     removed: str = ""                   # why it was dropped ("" = still in play)
+    order: int = 0                      # position in drawing order (subpaths of one drawing in sequence)
+    outline: float = 0.0                # > 0: centreline of a filled outline ("outlined stroke") this wide
+    clip: tuple | None = None           # clip rectangle still to apply (a partly hidden filled outline)
 
     @property
     def key(self) -> tuple:
@@ -274,14 +288,66 @@ def _read_pieces(doc, page: int, rect) -> list[_Piece]:
                 closed = True
             if fill is not None and not closed and len(arr) > 2:
                 closed = True  # a filled outline is implicitly closed
-            for part, part_closed in _clipped(arr, closed, d.get("_clip")):
+            clip = d.get("_clip")
+            if _partly_clipped_outline(arr, closed, fill, stroke, clip):
+                # a line drawn as a filled outline that runs past the axes: kept whole for now, cut to the
+                # visible part once its centreline is known (_outlines_to_strokes)
+                parts = [(arr, closed)]
+            else:
+                parts = _clipped(arr, closed, clip)
+                clip = None
+            for part, part_closed in parts:
                 x0, y0 = part.min(axis=0)
                 x1, y1 = part.max(axis=0)
                 if x1 < r.x0 or x0 > r.x1 or y1 < r.y0 or y0 > r.y1:
                     continue
                 pieces.append(_Piece(idx, seq, stroke, fill, width, dashes, part, part_closed, nc, is_rect,
-                                     len(d["items"])))
+                                     len(d["items"]), order=len(pieces),
+                                     clip=(clip.x0, clip.y0, clip.x1, clip.y1) if clip is not None else None))
     return pieces
+
+
+def _partly_clipped_outline(arr: np.ndarray, closed: bool, fill, stroke, clip) -> bool:
+    """A filled, unstroked closed outline bigger than a symbol, thin enough to be an outlined stroke,
+    partly inside the clip region."""
+    if clip is None or clip.is_empty or not closed or fill is None or stroke is not None or len(arr) < 6:
+        return False
+    x0, y0 = arr.min(axis=0)
+    x1, y1 = arr.max(axis=0)
+    if max(x1 - x0, y1 - y0) < 15:
+        return False
+    inside = ((arr[:, 0] >= clip.x0) & (arr[:, 0] <= clip.x1)
+              & (arr[:, 1] >= clip.y0) & (arr[:, 1] <= clip.y1))
+    if inside.all() or not inside.any():
+        return False
+    per = float(np.hypot(*np.diff(np.vstack([arr, arr[:1]]), axis=0).T).sum())
+    return per > 0 and 2 * _polygon_area(arr) / per <= MAX_OUTLINE_WIDTH
+
+
+def _cut_to_rect(line: np.ndarray, box) -> list[np.ndarray]:
+    """The parts of a polyline inside `box` (x0, y0, x1, y1), cut exactly at its edges."""
+    out: list[list] = []
+    cur: list = []
+    for a, b in zip(line[:-1], line[1:]):
+        seg = _clip_segment(tuple(a), tuple(b), box)
+        if seg is None:
+            if cur:
+                out.append(cur)
+                cur = []
+            continue
+        p, q = seg
+        if cur and math.hypot(p[0] - cur[-1][0], p[1] - cur[-1][1]) > 1e-6:
+            out.append(cur)
+            cur = []
+        if not cur:
+            cur = [p]
+        cur.append(q)
+        if math.hypot(q[0] - b[0], q[1] - b[1]) > 1e-6:      # left the box here
+            out.append(cur)
+            cur = []
+    if cur:
+        out.append(cur)
+    return [np.asarray(c, dtype=float) for c in out if len(c) >= 2]
 
 
 def _clipped(arr: np.ndarray, closed: bool, clip) -> list[tuple[np.ndarray, bool]]:
@@ -321,6 +387,10 @@ def _axis_segments(pieces: list[_Piece]):
                 out.append(("v", (ax + bx) / 2, min(ay, by), max(ay, by), p))
             elif abs(ay - by) < 0.05:
                 out.append(("h", (ay + by) / 2, min(ax, bx), max(ax, bx), p))
+        elif p.closed and not (p.n_curves == 0 and 4 <= len(p.pts) <= 5):
+            bar = _thin_bar(p)           # an axis line drawn as the outline of a stroke
+            if bar is not None and p.fill:
+                out.append((bar[0], bar[1], bar[2], bar[3], p))
         elif p.closed and p.n_curves == 0 and 4 <= len(p.pts) <= 5:
             x0, y0, x1, y1 = p.bbox
             pts = p.pts
@@ -458,7 +528,8 @@ def _glyph_lines(pieces: list[_Piece]) -> list[_TextLine]:
     A glyph: a filled, unstroked drawing a few points tall with a complex outline (a dozen or more path
     items; a circle symbol has 4-8). Glyphs side by side on a common band form a line (its text is
     unknown); simple shapes of the same colour inside or right next to it (the dot of "3.9", the bars of
-    "=") join it.
+    "=") join it. A lone "glyph" repeated three or more times with the same outline, not along one text
+    row, is a plot symbol drawn as a complex outline (a square ring), not text.
     """
     by_shape: dict[int, list[_Piece]] = defaultdict(list)
     for p in pieces:
@@ -487,6 +558,29 @@ def _glyph_lines(pieces: list[_Piece]) -> list[_TextLine]:
                 break
         else:
             lines.append([g])
+    # identical lone outlines scattered over the plot are symbols; a letter of vertical text (a rotated
+    # axis title) is lone too, but has other letters right next to it
+    lone = [ln[0] for ln in lines if len(ln) == 1]
+
+    def same_shape(a, b) -> bool:
+        return a[4] == b[4] and a[5] == b[5] and abs((a[2] - a[0]) - (b[2] - b[0])) <= 0.3 and \
+            abs((a[3] - a[1]) - (b[3] - b[1])) <= 0.3
+
+    def has_other_letter_near(g) -> bool:
+        tol = 0.5 * max(g[2] - g[0], g[3] - g[1])
+        return any(not same_shape(g, o) and o[0] - tol <= g[2] and g[0] - tol <= o[2] and o[1] - tol <= g[3]
+                   and g[1] - tol <= o[3] for o in glyphs if o is not g)
+
+    symbols = set()
+    for g in lone:
+        if id(g) in symbols:
+            continue
+        same = [o for o in lone if same_shape(g, o)]
+        cys = [(o[1] + o[3]) / 2 for o in same]
+        if len(same) >= 3 and max(cys) - min(cys) > g[3] - g[1] and \
+                not any(has_other_letter_near(o) for o in same):
+            symbols.update(id(o) for o in same)
+    lines = [ln for ln in lines if not (len(ln) == 1 and id(ln[0]) in symbols)]
     out = []
     for ln in lines:
         x0, y0 = min(g[0] for g in ln), min(g[1] for g in ln)
@@ -504,10 +598,254 @@ def _glyph_lines(pieces: list[_Piece]) -> list[_TextLine]:
     return out
 
 
+# ---------------------------------------------------------------------- outlined strokes
+MAX_OUTLINE_WIDTH = 2.0     # thickest filled outline still read as a line (points)
+
+
+def _polyline_project(p: np.ndarray, line: np.ndarray, p_arc: np.ndarray | None = None,
+                      margin: float = 0.0) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """For each point of `p` (n, 2): the nearest point on polyline `line`, its distance and its arc
+    position along `line`. Worked in blocks of points to keep memory small; with `p_arc` (each point's
+    expected arc position along `line`) a block only looks at the stretch of `line` within `margin` of
+    its expected positions, which keeps long outlines fast."""
+    a, b = line[:-1], line[1:]
+    ab = b - a
+    ll = np.maximum((ab ** 2).sum(axis=1), 1e-18)
+    seg_len = np.sqrt(ll)
+    cum = np.concatenate([[0.0], np.cumsum(seg_len)])
+    qs, ds, ts = [], [], []
+    for i in range(0, len(p), 256):
+        blk = p[i:i + 256]
+        lo, hi = 0, len(a)
+        if p_arc is not None:
+            lo = max(0, int(np.searchsorted(cum, p_arc[i:i + 256].min() - margin)) - 1)
+            hi = min(len(a), int(np.searchsorted(cum, p_arc[i:i + 256].max() + margin)) + 1)
+        sa, sab, sll = a[lo:hi], ab[lo:hi], ll[lo:hi]
+        t = np.clip(((blk[:, None, :] - sa[None, :, :]) * sab[None, :, :]).sum(axis=2) / sll[None, :], 0.0, 1.0)
+        q = sa[None, :, :] + t[:, :, None] * sab[None, :, :]
+        d = np.hypot(q[:, :, 0] - blk[:, None, 0], q[:, :, 1] - blk[:, None, 1])
+        k = np.argmin(d, axis=1)
+        rows = np.arange(len(blk))
+        qs.append(q[rows, k])
+        ds.append(d[rows, k])
+        ts.append(cum[lo + k] + t[rows, k] * seg_len[lo + k])
+    return np.vstack(qs), np.concatenate(ds), np.concatenate(ts)
+
+
+def _outline_centreline(pts: np.ndarray) -> tuple[np.ndarray, float] | None:
+    """The centreline of a thin filled outline (a line drawn as the outline of its stroke, as
+    Illustrator's "outline stroke" and Nature's figures do), or None if the shape isn't one.
+
+    The outline runs along one side of the line, round the cap, back along the other side and round the
+    other cap. Seen from a cap's tip the outline is locally a mirror image of itself (and roughly so as a
+    whole): the tips are where that holds best. Between the tips are the two sides; the stroke width is
+    the median distance from one side to the other. The outline is accepted if the width is at most
+    MAX_OUTLINE_WIDTH and even along most of the line (60 % within half a width; the sides of a thick,
+    noisy line touch where it turns sharply), the line is at least three
+    widths long and its ends don't meet (a ring is a symbol). The centreline is the midpoint between each
+    point of one side and its nearest point on the other, ending where the outline first reaches its full
+    width behind each tip (the centre of a round cap, the tip of a butt cap). Returns (centreline vertices
+    from one end to the other, stroke width).
+    """
+    if len(pts) > 1 and np.hypot(*(pts[0] - pts[-1])) > _EPS:
+        pts = np.vstack([pts, pts[:1]])
+    seg = np.hypot(*np.diff(pts, axis=0).T)
+    per = float(seg.sum())
+    if per < 4.0 or len(pts) < 5:
+        return None
+    if 2 * _polygon_area(pts[:-1]) / per > MAX_OUTLINE_WIDTH:
+        return None
+    x, y = pts[:, 0], pts[:, 1]
+    cum = np.concatenate([[0.0], np.cumsum(seg)])
+
+    def at(a) -> np.ndarray:
+        a = np.mod(np.asarray(a, dtype=float), per)
+        return np.stack([np.interp(a, cum, x), np.interp(a, cum, y)], axis=-1)
+
+    # tips: coarse search on a uniform resampling (whole-outline mirror symmetry), then a fine local one
+    m = int(np.clip(per / 0.25, 64, 512))
+    m -= m % 2
+    s = np.linspace(0.0, per, m, endpoint=False)
+    rs = at(s)
+    half = m // 2
+    j = np.arange(1, half)
+    fwd = (np.arange(m)[:, None] + j[None, :]) % m
+    bwd = (np.arange(m)[:, None] - j[None, :]) % m
+    cost = np.hypot(rs[fwd, 0] - rs[bwd, 0], rs[fwd, 1] - rs[bwd, 1]).mean(axis=1)
+    k0 = int(np.argmin(cost))
+    win = max(2, int(0.05 * m))
+    ks = (k0 + half + np.arange(-win, win + 1)) % m
+    k1 = int(ks[np.argmin(cost[ks])])
+    local = np.linspace(0.0, min(per / 4, 4.0), 81)[1:]
+
+    def refine(s0: float) -> float:
+        cand = s0 + np.linspace(-per / m, per / m, 41)
+        pa = at(cand[:, None] + local[None, :])
+        pb = at(cand[:, None] - local[None, :])
+        cost = np.hypot(pa[..., 0] - pb[..., 0], pa[..., 1] - pb[..., 1]).mean(axis=1)
+        return float(cand[np.argmin(cost)]) % per
+
+    tip1, tip2 = refine(s[k0]), refine(s[k1])
+
+    def side(a0: float, a1: float) -> np.ndarray:
+        """Outline from arc position a0 forward to a1 (wrapping), with the original vertices."""
+        span = (a1 - a0) % per
+        inner = sorted(((c - a0) % per, i) for i, c in enumerate(cum[:-1]))
+        out = [at(a0)] + [pts[i] for d, i in inner if 0 < d < span] + [at(a1)]
+        return np.array(out)
+
+    a_raw, b_raw = side(tip1, tip2), side(tip2, tip1)[::-1]
+    len_a = float(np.hypot(*np.diff(a_raw, axis=0).T).sum())
+    step = max(0.1, len_a / 1500)
+    len_b = float(np.hypot(*np.diff(b_raw, axis=0).T).sum())
+    a_side = _densify(a_raw, step)
+    b_side = _densify(b_raw, step)
+    # the partner of a point on one side is at about the same fraction of the way along the other side
+    t_a = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(a_side, axis=0).T))])
+    t_b = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(b_side, axis=0).T))])
+    band = max(10.0, 0.1 * max(len_a, len_b))
+    q_ab, d_ab, _ = _polyline_project(a_side, b_raw, t_a * len_b / max(len_a, 1e-9), band)
+    q_ba, d_ba, t_ba = _polyline_project(b_side, a_raw, t_b * len_a / max(len_b, 1e-9), band)
+    width = float(np.median(d_ab))
+    if width <= 0.02 or width > MAX_OUTLINE_WIDTH or len_a - width < max(3 * width, 1.5):
+        return None
+    body = d_ab[(t_a > 2 * width) & (t_a < len_a - 2 * width)]
+    # (where a thick, noisy line turns sharply its two sides touch: 60 % even is enough)
+    if body.size == 0 or np.mean(np.abs(body - width) <= 0.5 * width + 0.1) < 0.6:
+        return None
+    mids = np.vstack([(a_side + q_ab) / 2, (b_side + q_ba) / 2])
+    gap = np.concatenate([d_ab, d_ba])
+    pos = np.concatenate([t_a, t_ba])        # order along the line: arc position on side A
+    keep = gap >= 0.8 * width                # inside the caps the two sides close in
+    line = mids[keep][np.argsort(pos[keep], kind="stable")]
+
+    def cap_end(tip: float) -> np.ndarray:
+        js = np.arange(1, int((2 * width + 0.5) / 0.02)) * 0.02
+        pa, pb = at(tip + js), at(tip - js)
+        hit = np.nonzero(np.hypot(*(pa - pb).T) >= 0.95 * width)[0]
+        if not hit.size:
+            return at(tip)
+        return (pa[hit[0]] + pb[hit[0]]) / 2
+
+    end1, end2 = cap_end(tip1), cap_end(tip2)
+    inner = (np.hypot(*(line - end1).T) > 0.5 * width) & (np.hypot(*(line - end2).T) > 0.5 * width)
+    line = _dedupe(_simplify(np.vstack([end1, line[inner], end2]), min(0.05, 0.2 * width)))
+    if len(line) < 2 or np.hypot(*(line[0] - line[-1])) < 2 * width + 0.5:
+        return None                      # a closed loop (a ring-shaped symbol), not a line
+    return line, width
+
+
+def _densify(poly: np.ndarray, step: float) -> np.ndarray:
+    """The polyline with extra points on its segments, at most `step` apart (its vertices kept)."""
+    out = [poly[:1]]
+    for a, b in zip(poly[:-1], poly[1:]):
+        n = int(math.ceil(float(np.hypot(*(b - a))) / step))
+        if n > 1:
+            t = np.linspace(0.0, 1.0, n + 1)[1:, None]
+            out.append(a + t * (b - a))
+        else:
+            out.append(b[None, :])
+    return np.vstack(out)
+
+
+def _outlines_to_strokes(pieces: list[_Piece], glyphs: list, area) -> None:
+    """Read thin filled outlines (lines drawn as filled shapes) as stroked lines along their centre.
+
+    Glyph outlines (text drawn as paths) and thin filled rectangles (frames, ticks, rules, the arms of
+    "+" symbols) are left alone. A curve outline shorter than 6 pt that doesn't continue another one is a
+    bracket or a letter of outlined text, not data: it is dropped. The piece keeps its drawing order and
+    becomes an open stroke in its fill colour; its `outline` is the width.
+    """
+    extra: list[_Piece] = []
+    curves: list[_Piece] = []
+    for p in pieces:
+        if p.removed or not p.fill or p.stroke or not p.closed:
+            if p.clip is not None and not p.removed:
+                p.removed = "hidden (clipped)"
+            continue
+        x0, y0, x1, y1 = p.bbox
+        cx, cy = p.center
+        if any(g.color == p.fill and g.x0 - 0.2 <= cx <= g.x1 + 0.2 and g.y0 - 0.2 <= cy <= g.y1 + 0.2
+               for g in glyphs):
+            continue
+        if _thin_bar(p) is not None:
+            continue                     # frames, ticks, rules and symbol arms stay as they are
+        if p.is_rect or len(p.pts) < 6 or max(x1 - x0, y1 - y0) < 2.0:
+            if p.clip is not None:
+                p.removed = "hidden (clipped)"
+            continue
+        res = _outline_centreline(p.pts)
+        if res is None:
+            if p.clip is not None:
+                p.removed = "hidden (clipped)"
+            continue
+        line, width = res
+        if p.clip is not None:
+            parts = _cut_to_rect(line, p.clip)
+            if not parts:
+                p.removed = "hidden (clipped)"
+                continue
+            line = parts[0]
+            for part in parts[1:]:
+                q = _Piece(p.shape, p.seq, p.fill, None, round(width, 2), p.dashes, part, False,
+                           n_items=p.n_items, order=p.order, outline=width)
+                extra.append(q)
+        if area is not None:
+            ax0, ay0, ax1, ay1 = area
+            tol = 1.0 + width
+            on_frame = (np.abs(line[:, 0] - ax0) < tol) | (np.abs(line[:, 0] - ax1) < tol) | \
+                (np.abs(line[:, 1] - ay0) < tol) | (np.abs(line[:, 1] - ay1) < tol)
+            if on_frame.all() and len(line) <= 5:
+                p.removed = "axis/grid line"     # axis lines drawn as one outline (an "L")
+                continue
+        p.pts = line
+        p.closed = False
+        p.n_curves = 0
+        p.stroke, p.fill = p.fill, None
+        p.width = round(width, 2)
+        p.outline = width
+        p.__dict__.pop("bbox", None)    # cached_property
+        curves.append(p)
+    pieces.extend(extra)
+    curves += extra
+    for p in pieces:
+        if p.clip is not None and not p.outline and not p.removed:
+            p.removed = "hidden (clipped)"
+    ends = [(p, e) for p in curves for e in (p.pts[0], p.pts[-1])]
+    for p in curves:
+        if float(np.hypot(*np.diff(p.pts, axis=0).T).sum()) >= 6.0:
+            continue
+        tol = max(1.0, 2 * p.outline)
+        joined = any(q is not p and q.stroke == p.stroke
+                     and min(np.hypot(*(e - p.pts[0])), np.hypot(*(e - p.pts[-1]))) < tol for q, e in ends)
+        if not joined:
+            p.removed = "short outline (a bracket or letter)"
+    # pieces of one line measure a little differently: one width per colour and similar width (style key)
+    by_color: dict[str, list[_Piece]] = defaultdict(list)
+    for p in pieces:
+        if p.outline:
+            by_color[p.stroke].append(p)
+    for ps in by_color.values():
+        ps.sort(key=lambda q: q.outline)
+        group = [ps[0]]
+        for q in ps[1:] + [None]:
+            if q is not None and q.outline <= 1.3 * group[0].outline:
+                group.append(q)
+                continue
+            w = round(float(np.median([g.outline for g in group])), 2)
+            for g in group:
+                g.width = w
+            group = [q]
+
+
 # ---------------------------------------------------------------------- cleaning
 def _drop_frame_and_grid(pieces: list[_Piece], area) -> None:
     x0, y0, x1, y1 = area
     w, h = x1 - x0, y1 - y0
+    by_shape: dict[int, list[_Piece]] = defaultdict(list)
+    for p in pieces:
+        by_shape[p.shape].append(p)
+    dots: dict[str, list[_Piece]] = defaultdict(list)    # dots right on an axis line
     for p in pieces:
         if p.removed:
             continue
@@ -516,25 +854,91 @@ def _drop_frame_and_grid(pieces: list[_Piece], area) -> None:
             p.removed = "white"
             continue
         bx0, by0, bx1, by1 = p.bbox
-        if p.fill and not p.stroke and (bx1 - bx0) * (by1 - by0) > 0.25 * w * h:
-            p.removed = "background"
+        if p.fill and not p.stroke and (bx1 - bx0) * (by1 - by0) > 0.25 * w * h and \
+                _polygon_area(p.pts) > 0.3 * (bx1 - bx0) * (by1 - by0):
+            p.removed = "background"     # (a thin outline across the plot is a line: _outlines_to_strokes)
             continue
         if p.closed and p.n_curves == 0 and len(p.pts) <= 5 and \
                 abs(bx0 - x0) < 2 and abs(bx1 - x1) < 2 and abs(by0 - y0) < 2 and abs(by1 - y1) < 2:
             p.removed = "frame"
             continue
-        if p.is_segment or (p.is_rect and min(bx1 - bx0, by1 - by0) < 1.5):
-            dx, dy = bx1 - bx0, by1 - by0
-            if dy < 0.05 * max(dx, 1e-6) + 0.05:          # horizontal
-                if dx >= 0.5 * w:
+        cx, cy = p.center
+        if p.size <= 1.0 and p.closed:
+            for edge, on in (("x0", abs(cx - x0) < 0.4), ("x1", abs(cx - x1) < 0.4),
+                             ("y0", abs(cy - y0) < 0.4), ("y1", abs(cy - y1) < 0.4)):
+                inside = y0 - 1 <= cy <= y1 + 1 if edge[0] == "x" else x0 - 1 <= cx <= x1 + 1
+                if on and inside:
+                    dots[edge].append(p)         # (a corner dot lies on two edges)
+        bar = _thin_bar(p)
+        if bar is not None:
+            kind, const, lo, hi, thick = bar
+            # a tick touches the axis line (a filled one reaches its middle); the arm of a "+" symbol next
+            # to the axis (another bar of its drawing crossing it in the middle) is not a tick
+            reach = 1.0 if not thick else 0.6 + thick / 2
+            if thick and hi - lo < 15 and any(q is not p and math.hypot(q.center[0] - cx, q.center[1] - cy)
+                                               < 0.3 * p.size for q in by_shape[p.shape]):
+                continue
+            if kind == "h":
+                if hi - lo >= 0.5 * w:
                     p.removed = "axis/grid line"
-                elif dx < 15 and (abs(bx0 - x0) < 1 or abs(bx1 - x0) < 1 or abs(bx0 - x1) < 1 or abs(bx1 - x1) < 1):
+                elif hi - lo < 15 and y0 - reach <= const <= y1 + reach and \
+                        min(abs(lo - x0), abs(hi - x0), abs(lo - x1), abs(hi - x1)) < reach:
                     p.removed = "tick"
-            elif dx < 0.05 * max(dy, 1e-6) + 0.05:        # vertical
-                if dy >= 0.5 * h:
+            else:
+                if hi - lo >= 0.5 * h:
                     p.removed = "axis/grid line"
-                elif dy < 15 and (abs(by0 - y0) < 1 or abs(by1 - y0) < 1 or abs(by0 - y1) < 1 or abs(by1 - y1) < 1):
+                elif hi - lo < 15 and x0 - reach <= const <= x1 + reach and \
+                        min(abs(lo - y0), abs(hi - y0), abs(lo - y1), abs(hi - y1)) < reach:
                     p.removed = "tick"
+    # zero-length ticks (the round cap alone): a row of dots on an axis line, well apart (a dotted data
+    # line running along the axis has its dots close together)
+    for edge, ds in dots.items():
+        pos = sorted(p.center[1] if edge[0] == "x" else p.center[0] for p in ds)
+        pos = [q for k, q in enumerate(pos) if k == 0 or q - pos[k - 1] > 0.3]   # one dot drawn twice
+        if len(pos) >= 3 and min(np.diff(pos)) >= 3.0:
+            for p in ds:
+                p.removed = "tick"
+
+
+def _polygon_area(pts: np.ndarray) -> float:
+    x, y = pts[:, 0], pts[:, 1]
+    return 0.5 * abs(float(np.dot(x, np.roll(y, -1)) - np.dot(np.roll(x, -1), y)))
+
+
+def _thin_bar(p: _Piece) -> tuple[str, float, float, float, float] | None:
+    """A straight axis-parallel stroke: a segment, a thin filled rectangle, or the filled outline of a
+    straight stroke with rounded ends (how Mathematica, Illustrator and others draw tick marks, frames and
+    axis lines). Returns (orientation "h"/"v", position across, start, end along, thickness), or None."""
+    x0, y0, x1, y1 = p.bbox
+    dx, dy = x1 - x0, y1 - y0
+    if p.is_segment:
+        if dy < 0.05 * max(dx, 1e-6) + 0.05:
+            return ("h", (y0 + y1) / 2, x0, x1, 0.0)
+        if dx < 0.05 * max(dy, 1e-6) + 0.05:
+            return ("v", (x0 + x1) / 2, y0, y1, 0.0)
+        return None
+    if not (p.closed and min(dx, dy) < 1.5):
+        return None
+    if p.n_curves == 0 and 4 <= len(p.pts) <= 5:
+        d = np.diff(p.pts, axis=0)
+        if not np.all((np.abs(d[:, 0]) < 0.05) | (np.abs(d[:, 1]) < 0.05)):
+            return None                  # a rotated bar
+        ratio = 1.25
+    elif p.fill is not None and p.stroke is None and max(dx, dy) >= 1.5:
+        # an outlined straight stroke (round or square ends): axis-parallel only if its thin side is just
+        # the stroke width (a slightly sloped data segment is thin too, but wider than its stroke)
+        per = float(np.hypot(*np.diff(np.vstack([p.pts, p.pts[:1]]), axis=0).T).sum())
+        width = 2 * _polygon_area(p.pts) / per if per > 0 else 0.0
+        if min(dx, dy) > 1.15 * width + 0.05:
+            return None
+        ratio = 2.5
+    else:
+        return None
+    if dx >= ratio * dy:
+        return ("h", (y0 + y1) / 2, x0, x1, dy)
+    if dy >= ratio * dx:
+        return ("v", (x0 + x1) / 2, y0, y1, dx)
+    return None
 
 
 def _insets(pieces: list[_Piece], area, lines: list[_TextLine]) -> list[tuple[float, float, float, float]]:
@@ -546,7 +950,8 @@ def _insets(pieces: list[_Piece], area, lines: list[_TextLine]) -> list[tuple[fl
     """
     x0, y0, x1, y1 = area
     w, h = x1 - x0, y1 - y0
-    live = [p for p in pieces if not p.removed]
+    # an inset's frame is long enough to have been taken for a grid line already
+    live = [p for p in pieces if not p.removed or p.removed == "axis/grid line"]
     segs = _axis_segments(live)
     hs = [s for s in segs if s[0] == "h" and s[3] - s[2] >= 0.15 * w]
     vs = [s for s in segs if s[0] == "v" and s[3] - s[2] >= 0.15 * h]
@@ -645,12 +1050,19 @@ def _find_legend(pieces: list[_Piece], lines: list[_TextLine], area) -> dict[tup
         cands.sort(key=lambda a: a[0])
         g0, first = cands[0]
         fx0, _, fx1, _ = first.bbox
+        sample_shapes = set()
         for g, p in cands:
             bx0, _, bx1, _ = p.bbox
             if p is first or g <= g0 + 0.25 * h or (bx0 < fx1 and bx1 > fx0):
                 p.removed = "legend"
+                sample_shapes.add(p.shape)
                 if ln.text:
                     names.setdefault(p.key, ln.text)
+        # the rest of a sample drawn as several subpaths (a dotted sample line drawn dot by dot)
+        for p in live:
+            if not p.removed and p.shape in sample_shapes and ln.x0 - 6 * h <= p.bbox[0] and \
+                    p.bbox[2] <= ln.x0 + 0.5 and abs(p.center[1] - ln.cy) <= 0.45 * h:
+                p.removed = "legend"
     return names
 
 
@@ -764,6 +1176,21 @@ def _distinct_vertices(pts: np.ndarray) -> list[np.ndarray]:
     return keep
 
 
+def _bar_shape(p: _Piece) -> bool | None:
+    """A closed four-corner outline at least 2.5 times as long as wide (one arm of a "+" or "x" drawn as
+    a filled bar): True if axis-parallel, False if rotated, None if not a bar."""
+    if not p.closed or p.n_curves:
+        return None
+    k = _distinct_vertices(p.pts)
+    if len(k) != 4:
+        return None
+    e1, e2 = k[1] - k[0], k[2] - k[1]
+    a, b = float(np.hypot(*e1)), float(np.hypot(*e2))
+    if min(a, b) <= 0 or max(a, b) < 2.5 * min(a, b):
+        return None
+    return all(abs(e[0]) < 0.05 * np.hypot(*e) or abs(e[1]) < 0.05 * np.hypot(*e) for e in (e1, e2))
+
+
 def _shape_of(pieces: list[_Piece]) -> str:
     if any(p.n_curves for p in pieces):
         return "circle"
@@ -771,6 +1198,11 @@ def _shape_of(pieces: list[_Piece]) -> str:
     if len(segs) >= 2 and len(segs) == len(pieces):
         axis_aligned = all(abs(p.pts[0, 0] - p.pts[1, 0]) < 0.05 or abs(p.pts[0, 1] - p.pts[1, 1]) < 0.05 for p in segs)
         return "plus" if axis_aligned else "x"
+    if len(pieces) >= 2:
+        # crossing filled bars: "+" (axis-parallel), "x" or "*" (some of them rotated)
+        bars = [_bar_shape(p) for p in pieces]
+        if all(b is not None for b in bars):
+            return "plus" if all(bars) else "x"
     p = max(pieces, key=lambda q: len(q.pts))
     keep = _distinct_vertices(p.pts)
     n = len(keep)
@@ -783,7 +1215,106 @@ def _shape_of(pieces: list[_Piece]) -> str:
         edges = np.diff(np.vstack([k, k[:1]]), axis=0)
         aligned = all(abs(e[0]) < 0.05 * np.hypot(*e) or abs(e[1]) < 0.05 * np.hypot(*e) for e in edges)
         return "square" if aligned else "diamond"
+    if n > 4:
+        # a many-cornered outline (a ring: outer and inner outline in one path, rounded corners)
+        k = np.asarray(keep)
+        (x0, y0), (x1, y1) = k.min(axis=0), k.max(axis=0)
+        s = max(x1 - x0, y1 - y0)
+
+        def near(pt, tol):
+            return float(np.min(np.hypot(*(k - np.asarray(pt)).T))) < tol * s
+
+        corners = [(x0, y0), (x1, y0), (x0, y1), (x1, y1)]
+        mids = [((x0 + x1) / 2, y0), ((x0 + x1) / 2, y1), (x0, (y0 + y1) / 2), (x1, (y0 + y1) / 2)]
+        if s > 0 and all(near(c, 0.15) for c in corners):
+            return "square"
+        if s > 0 and all(near(m, 0.1) for m in mids) and not any(near(c, 0.25) for c in corners):
+            return "diamond"
     return "circle"
+
+
+def _dotted_runs(units: list[_Unit]) -> tuple[list[list[_Unit]], list[_Unit]]:
+    """Dotted lines drawn as a row of tiny filled dots, one after another (Mathematica does this).
+
+    A run is at least 8 filled dots of one size (at most 1.6 pt; hollow symbols are never dots), each
+    drawn right after the previous one at
+    0.5-4 dot sizes from it, evenly spaced (80 % of the gaps within -25 %/+33 % of the median gap). Dots
+    of the same size just past a run's ends (the pattern restarting, or drawn out of order) join it.
+    Returns (runs of dots in line order, the other units).
+    """
+    dots = [u for u in units if 0 < u.size <= 1.6 and all(q.closed and q.fill and not q.stroke for q in u.pieces)]
+    if len(dots) < 8:
+        return [], units
+    dots.sort(key=lambda u: min(q.order for q in u.pieces))
+    runs: list[list[_Unit]] = []
+    cur = [dots[0]]
+    for u in dots[1:]:
+        a = cur[-1]
+        s = max(a.size, u.size)
+        d = math.hypot(a.center[0] - u.center[0], a.center[1] - u.center[1])
+        if abs(a.size - u.size) <= 0.25 * s and 0.5 * s <= d <= 4.0 * s + 0.5:
+            cur.append(u)
+        else:
+            runs.append(cur)
+            cur = [u]
+    runs.append(cur)
+    good = []
+    for r in runs:
+        if len(r) < 8:
+            continue
+        c = np.array([u.center for u in r])
+        gaps = np.hypot(*np.diff(c, axis=0).T)
+        m = float(np.median(gaps))
+        if m > 0 and np.mean((gaps > 0.75 * m) & (gaps < 1.33 * m)) >= 0.8:
+            good.append(r)
+    if not good:
+        return [], units
+    used = {id(u) for r in good for u in r}
+    changed = True
+    while changed:
+        changed = False
+        for u in dots:
+            if id(u) in used:
+                continue
+            for r in good:
+                s = float(np.median([v.size for v in r]))
+                if abs(u.size - s) > 0.25 * s:
+                    continue
+                for end, at in ((r[0], 0), (r[-1], len(r))):
+                    if math.hypot(end.center[0] - u.center[0], end.center[1] - u.center[1]) <= 4.0 * s + 0.5:
+                        r.insert(at, u)
+                        used.add(id(u))
+                        changed = True
+                        break
+                if id(u) in used:
+                    break
+    return good, [u for u in units if id(u) not in used]
+
+
+def _simplify(pts: np.ndarray, tol: float) -> np.ndarray:
+    """Douglas-Peucker: drop vertices within `tol` of the line through their neighbours."""
+    if len(pts) < 3:
+        return pts
+    keep = np.zeros(len(pts), dtype=bool)
+    keep[0] = keep[-1] = True
+    stack = [(0, len(pts) - 1)]
+    while stack:
+        i, j = stack.pop()
+        if j <= i + 1:
+            continue
+        a, b = pts[i], pts[j]
+        ab = b - a
+        n = float(np.hypot(*ab))
+        seg = pts[i + 1:j]
+        if n < 1e-12:
+            d = np.hypot(*(seg - a).T)
+        else:
+            d = np.abs(ab[0] * (seg[:, 1] - a[1]) - ab[1] * (seg[:, 0] - a[0])) / n
+        k = int(np.argmax(d))
+        if d[k] > tol:
+            keep[i + 1 + k] = True
+            stack += [(i, i + 1 + k), (i + 1 + k, j)]
+    return pts[keep]
 
 
 def _units(pieces: list[_Piece], small: float) -> tuple[list[_Unit], list[_Piece], list[_Piece]]:
@@ -907,6 +1438,21 @@ def _tracks(chains: list[np.ndarray], gap_limit: float) -> list[np.ndarray]:
     return [np.vstack(t) for t in tracks]
 
 
+def _merge_close(pts: np.ndarray, tol: float) -> np.ndarray:
+    """Replace runs of consecutive vertices closer than `tol` by their mean."""
+    if len(pts) < 2:
+        return pts
+    out, run = [], [pts[0]]
+    for q in pts[1:]:
+        if np.hypot(*(q - run[-1])) < tol:
+            run.append(q)
+        else:
+            out.append(np.mean(run, axis=0))
+            run = [q]
+    out.append(np.mean(run, axis=0))
+    return np.asarray(out)
+
+
 def _dedupe(pts: np.ndarray) -> np.ndarray:
     if len(pts) < 2:
         return pts
@@ -949,6 +1495,7 @@ def _clean(doc, page: int, rect) -> tuple[list[_Piece], tuple | None, dict[tuple
     _drop_tables(pieces)
     text = _text_lines(doc, page, rect)
     glyphs = _glyph_lines(pieces)
+    _outlines_to_strokes(pieces, glyphs, area)
     names = _find_legend(pieces, text + glyphs, area)
     # glyph outlines (text drawn as paths) are not data
     for p in pieces:
@@ -1006,10 +1553,27 @@ def find_series(doc, page: int, rect, calibration=None) -> list[Candidate]:
         groups[p.key].append(p)
 
     marker_sets: list[tuple[tuple, list[_Unit]]] = []
-    line_sets: list[tuple[tuple, list[np.ndarray]]] = []
+    line_sets: list[tuple[tuple, list[_Piece]]] = []
+    n_dots: dict[tuple, int] = {}
     loose_all: list[tuple[tuple, _Piece]] = []
     for key, ps in groups.items():
         units, loose, lines = _units(ps, small)
+        runs, units = _dotted_runs(units)
+        for r in runs:
+            # a dotted line drawn dot by dot: one line through the dot centres (straight stretches simplified)
+            size = float(np.median([u.size for u in r]))
+            centres = _simplify(np.array([u.center for u in r]), 0.05)
+            color = key[1] or key[0]
+            dkey = (color, None, round(size, 2), DOTTED)
+            first = min((q for u in r for q in u.pieces), key=lambda q: q.order)
+            piece = _Piece(-1, first.seq, color, None, size, DOTTED, centres, False, order=first.order)
+            for lk, ls in line_sets:
+                if lk == dkey:
+                    ls.append(piece)
+                    break
+            else:
+                line_sets.append((dkey, [piece]))
+            n_dots[dkey] = n_dots.get(dkey, 0) + len(r)
         # a straight segment touching no other piece of its style may be an error bar (checked below)
         ends = np.vstack([np.vstack([q.pts[0], q.pts[-1]]) for q in loose + lines]) if loose + lines else None
         solo = []
@@ -1027,59 +1591,7 @@ def find_series(doc, page: int, rect, calibration=None) -> list[Candidate]:
             line_sets.append((key, lines))
         loose_all += [(key, p) for p in loose + solo]
 
-    # error bars: loose bars through a marker centre (or line vertex), and the caps at their ends
-    centers: list[tuple[float, float]] = []
-    colors: list[set] = []
-    for key, us in marker_sets:
-        centers += [u.center for u in us]
-        colors += [{c for c in key[:2] if c}] * len(us)
-    for key, ls in line_sets:
-        if sum(len(p.pts) for p in ls) <= 60:  # a few-point line (error bars on a dense curve are rare)
-            for p in ls:
-                centers += [tuple(q) for q in p.pts]
-                colors += [{c for c in key[:2] if c}] * len(p.pts)
-    cen = np.asarray(centers) if centers else np.zeros((0, 2))
-    bars: list[tuple[tuple, _Piece]] = []
-    bar_ends: list[np.ndarray] = []
-    rest: list[tuple[tuple, _Piece]] = []
-    for key, p in loose_all:
-        (ax_, ay_), (bx_, by_) = p.pts
-        hit = False
-        if cen.size:
-            if abs(ax_ - bx_) < 0.05:     # vertical bar
-                lo, hi = min(ay_, by_), max(ay_, by_)
-                near = (np.abs(cen[:, 0] - ax_) < 0.3) & (cen[:, 1] >= lo - 0.3) & (cen[:, 1] <= hi + 0.3)
-            elif abs(ay_ - by_) < 0.05:   # horizontal bar
-                lo, hi = min(ax_, bx_), max(ax_, bx_)
-                near = (np.abs(cen[:, 1] - ay_) < 0.3) & (cen[:, 0] >= lo - 0.3) & (cen[:, 0] <= hi + 0.3)
-            else:
-                near = np.zeros(len(cen), dtype=bool)
-            # bars are drawn in the symbol's colour, or in black/grey
-            hit = any(p.stroke in colors[k] or _is_gray(p.stroke) for k in np.nonzero(near)[0])
-        if hit and p.size > 0.5:
-            bars.append((key, p))
-            bar_ends += [p.pts[0], p.pts[1]]
-        else:
-            rest.append((key, p))
-    caps = 0
-    loose_left: list[tuple[tuple, _Piece]] = []
-    ends = np.asarray(bar_ends) if bar_ends else np.zeros((0, 2))
-    for key, p in rest:
-        c = np.asarray(p.center)
-        if ends.size and np.min(np.hypot(*(ends - c).T)) < 0.3:
-            caps += 1
-        else:
-            loose_left.append((key, p))
-    # markers whose own style is just caps/bars ("_" markers matplotlib uses for caps)
-    if bar_ends:
-        kept = []
-        for key, us in marker_sets:
-            hits = sum(1 for u in us if np.min(np.hypot(*(ends - np.asarray(u.center)).T)) < 0.3)
-            if hits >= 0.8 * len(us):
-                caps += len(us)
-            else:
-                kept.append((key, us))
-        marker_sets = kept
+    bars, marker_sets, loose_left = _error_bars(marker_sets, line_sets, loose_all)
     n_bars = len(bars)
 
     # remaining loose segments are pieces of lines
@@ -1093,11 +1605,14 @@ def find_series(doc, page: int, rect, calibration=None) -> list[Candidate]:
 
     cands: list[Candidate] = []
     gap_limit = 0.2 * max(ax_w, ax_h)
+    outlined = {p.key for p in live if p.outline}
     for key, ls in line_sets:
         stroke, fill, width, dashes = key
         chains = _chains(ls)
         for tr in _tracks(chains, gap_limit):
             pts = _dedupe(tr)
+            if key in outlined:
+                pts = _merge_close(pts, max(0.1, 0.6 * width))   # the touching ends of two outline pieces
             dropped = 0
             if area is not None:
                 ok = np.array([_inside(q, area, 0.5) for q in pts])
@@ -1117,7 +1632,9 @@ def find_series(doc, page: int, rect, calibration=None) -> list[Candidate]:
                 continue  # a bracket or box drawn around a region (annotation)
             color = stroke or fill or "#000000"
             notes = [f"line with {len(pts)} vertices"]
-            if dashes:
+            if dashes == DOTTED:
+                notes.append(f"dotted (drawn as {n_dots.get(key, 0)} separate dots)")
+            elif dashes:
                 notes.append("dashed")
             if dropped:
                 notes.append(f"{dropped} vertices outside the axes dropped")
@@ -1164,6 +1681,145 @@ def find_series(doc, page: int, rect, calibration=None) -> list[Candidate]:
     return cands
 
 
+def _error_bars(marker_sets: list[tuple[tuple, list[_Unit]]], line_sets: list[tuple[tuple, list[_Piece]]],
+                loose_all: list[tuple[tuple, _Piece]]):
+    """Find error bars among the loose straight segments.
+
+    A **bar** is an axis-parallel segment on the vertical (or horizontal) line through a data point (a
+    symbol's centre, or a vertex of a few-point line) that covers the point, drawn in the symbol's colour
+    or in grey/black. It may run through the point (matplotlib, Origin) or start at it: Excel draws the
+    upper and the lower half separately from the symbol's centre, and with a near-zero error such a half
+    is only a fraction of a point long. A **cap** is a short segment centred on a bar's end. A symbol
+    is never a cap: only "_"-like symbols (strokes, no closed outline) sitting on the far ends of bars
+    (the ends away from the data point) are, and strokes crossing right on another series' symbol (the
+    bars and caps of a zero-length error, in grey or the symbol's colour) are error-bar pieces too.
+
+    Returns (bars as (style key, piece), marker sets without caps, the other loose segments).
+    """
+    centers: list[tuple[float, float]] = []
+    colors: list[set] = []
+    for key, us in marker_sets:
+        centers += [u.center for u in us]
+        colors += [{c for c in key[:2] if c}] * len(us)
+    for key, ls in line_sets:
+        if sum(len(p.pts) for p in ls) <= 60:  # a few-point line (error bars on a dense curve are rare)
+            for p in ls:
+                centers += [tuple(q) for q in p.pts]
+                colors += [{c for c in key[:2] if c}] * len(p.pts)
+    cen = np.asarray(centers) if centers else np.zeros((0, 2))
+    bars: list[tuple[tuple, _Piece]] = []
+    bar_ends: list[np.ndarray] = []     # every end of every bar
+    far_ends: list[np.ndarray] = []     # the ends away from the data point
+    rest: list[tuple[tuple, _Piece]] = []
+    for key, p in loose_all:
+        (ax_, ay_), (bx_, by_) = p.pts
+        hit = False
+        near = np.zeros(len(cen), dtype=bool)
+        if cen.size:
+            if abs(ax_ - bx_) < 0.05:     # vertical bar
+                lo, hi = min(ay_, by_), max(ay_, by_)
+                near = (np.abs(cen[:, 0] - ax_) < 0.3) & (cen[:, 1] >= lo - 0.3) & (cen[:, 1] <= hi + 0.3)
+            elif abs(ay_ - by_) < 0.05:   # horizontal bar
+                lo, hi = min(ax_, bx_), max(ax_, bx_)
+                near = (np.abs(cen[:, 1] - ay_) < 0.3) & (cen[:, 0] >= lo - 0.3) & (cen[:, 0] <= hi + 0.3)
+            # bars are drawn in the symbol's colour, or in black/grey
+            near &= np.array([p.stroke in colors[k] or _is_gray(p.stroke) for k in range(len(cen))],
+                             dtype=bool)
+            hit = bool(near.any())
+        hits = cen[near]
+        starts_at_point = hit and min(float(np.min(np.hypot(*(hits - e).T))) for e in p.pts) < 0.3
+        if hit and (p.size > 0.5 or starts_at_point):
+            bars.append((key, p))
+            for e in p.pts:
+                bar_ends.append(e)
+                if float(np.min(np.hypot(*(hits - e).T))) > 0.3:
+                    far_ends.append(e)
+        else:
+            rest.append((key, p))
+    loose_left: list[tuple[tuple, _Piece]] = []
+    ends = np.asarray(bar_ends) if bar_ends else np.zeros((0, 2))
+    for key, p in rest:
+        c = np.asarray(p.center)
+        if not (ends.size and np.min(np.hypot(*(ends - c).T)) < 0.3):   # else: a cap
+            loose_left.append((key, p))
+    far = np.asarray(far_ends) if far_ends else np.zeros((0, 2))
+    symbols = [(u.center, {c for c in key[:2] if c}) for key, us in marker_sets for u in us
+               if any(q.closed for q in u.pieces)]
+    sym_xy = np.asarray([s[0] for s in symbols]) if symbols else np.zeros((0, 2))
+    kept = []
+    for key, us in marker_sets:
+        strokes = [u for u in us if not any(q.closed for q in u.pieces)]
+        if far.size and strokes and len(strokes) == len(us):
+            # "_" symbols (matplotlib draws its caps as markers) on the far ends of bars
+            on_ends = sum(1 for u in us if np.min(np.hypot(*(far - np.asarray(u.center)).T)) < 0.3)
+            if on_ends >= 0.8 * len(us):
+                continue
+        if strokes and sym_xy.size and bars:
+            mine = {c for c in key[:2] if c}
+            gray = all(_is_gray(c) for c in mine)
+            drop = set()
+            for u in strokes:
+                for k in np.nonzero(np.hypot(*(sym_xy - np.asarray(u.center)).T) < 0.5)[0]:
+                    if gray or mine & symbols[k][1]:
+                        drop.add(id(u))
+            us = [u for u in us if id(u) not in drop]
+        if us:
+            kept.append((key, us))
+    return bars, kept, loose_left
+
+
+def image_check(doc, page: int, rect, found: list[Candidate] | None = None) -> str:
+    """Why the figure's image should be traced as well as its drawing read; "" when the drawing will do.
+
+    * pictures cover 30 % or more of the plot area: the plot is (partly) an embedded image, and what the
+      drawing holds may only be annotations on top of it;
+    * three or more small pictures sit inside the plot area: symbols pasted in as pictures (Nature
+      figures do this), which the drawing doesn't contain;
+    * `found` (vector candidates) has nothing usable: no series of three or more points with a
+      confidence of at least 50 % spanning a tenth of the plot.
+
+    Returns the reason in plain words.
+    """
+    rect = _norm_rect(rect)
+    area = plot_area(doc, page, rect) or rect
+    ax0, ay0, ax1, ay1 = area
+    aw, ah = ax1 - ax0, ay1 - ay0
+    if aw <= 0 or ah <= 0:
+        return ""
+    pg = doc._doc[page]
+    m = pg.rotation_matrix
+    n = 64
+    mask = np.zeros((n, n), dtype=bool)
+    small = 0
+    for info in pg.get_image_info():
+        r = pymupdf.Rect(info["bbox"]) * m
+        if r.is_empty or r.x1 <= ax0 or r.x0 >= ax1 or r.y1 <= ay0 or r.y0 >= ay1:
+            continue
+        cx, cy = (r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2
+        if max(r.width, r.height) <= max(12.0, 0.1 * max(aw, ah)) and ax0 <= cx <= ax1 and ay0 <= cy <= ay1:
+            small += 1
+        i0 = int(np.clip((r.x0 - ax0) / aw * n, 0, n))
+        i1 = int(np.clip(math.ceil((r.x1 - ax0) / aw * n), 0, n))
+        j0 = int(np.clip((r.y0 - ay0) / ah * n, 0, n))
+        j1 = int(np.clip(math.ceil((r.y1 - ay0) / ah * n), 0, n))
+        mask[j0:j1, i0:i1] = True
+    if mask.mean() >= 0.3:
+        return "the plot is partly or wholly a picture"
+    if small >= 3:
+        return "some symbols are pictures"
+    if found is not None:
+        usable = False
+        for c in found:
+            pts = np.asarray(c.points) if c.points else np.zeros((0, 2))
+            if c.confidence >= 0.5 and len(pts) >= 3 and \
+                    (np.ptp(pts[:, 0]) >= 0.1 * aw or np.ptp(pts[:, 1]) >= 0.1 * ah):
+                usable = True
+                break
+        if found and not usable:
+            return "the drawing has nothing that looks like a data series"
+    return ""
+
+
 def _fold_lines_into_markers(cands: list[Candidate]) -> list[Candidate]:
     """Fold a "line + symbol" plot's line into its marker series.
 
@@ -1206,19 +1862,19 @@ def _rgb_dist(a: str, b: str) -> float:
 
 
 def _note_error_bars(cands: list[Candidate], bars) -> None:
+    """Note on each series how many of its points carry an error bar: a bar centred on the point
+    (through it) or starting at it (Excel), not one that a curve merely crosses."""
     for c in cands:
         pts = np.asarray(c.points)
-        n = 0
+        if not len(pts):
+            continue
+        with_bar = np.zeros(len(pts), dtype=bool)
         for _, p in bars:
-            (ax_, ay_), (bx_, by_) = p.pts
-            if abs(ax_ - bx_) < 0.05:
-                lo, hi = min(ay_, by_), max(ay_, by_)
-                n += bool(np.any((np.abs(pts[:, 0] - ax_) < 0.3) & (pts[:, 1] >= lo - 0.3) & (pts[:, 1] <= hi + 0.3)))
-            else:
-                lo, hi = min(ax_, bx_), max(ax_, bx_)
-                n += bool(np.any((np.abs(pts[:, 1] - ay_) < 0.3) & (pts[:, 0] >= lo - 0.3) & (pts[:, 0] <= hi + 0.3)))
+            for q in (p.pts[0], p.pts[1], (p.pts[0] + p.pts[1]) / 2):
+                with_bar |= np.hypot(pts[:, 0] - q[0], pts[:, 1] - q[1]) < 0.3
+        n = int(with_bar.sum())
         if n:
-            c.notes += f"; error bars found on {min(n, len(c.points))} points (not extracted yet)"
+            c.notes += f"; error bars found on {n} point{'s' if n != 1 else ''} (not extracted yet)"
 
 
 def _drop_invalid(cands: list[Candidate], cal) -> None:
@@ -1308,7 +1964,9 @@ def _name(cands: list[Candidate], names: dict[tuple, str]) -> None:
             c.notes = f"legend '{c.name}'; " + c.notes
             c.confidence = round(min(1.0, c.confidence + 0.05), 3)
         else:
-            what = f"{c.marker} markers" if c.kind == MARKERS else ("dashed line" if c.style.get("dashes") else "line")
+            dashes = c.style.get("dashes")
+            line = "dotted line" if dashes == DOTTED else "dashed line" if dashes else "line"
+            what = f"{c.marker} markers" if c.kind == MARKERS else line
             c.name = f"{color_name(c.color).capitalize()} {what}"
         taken[c.name] += 1
     seen: dict[str, int] = defaultdict(int)

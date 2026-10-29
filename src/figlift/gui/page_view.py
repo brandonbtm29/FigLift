@@ -63,7 +63,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..core.calibration import LOG, AxisPoint
+from ..core.calibration import LOG, AxisPoint, Calibration
 from ..core.model import Figure, Point, Rect, Series
 from .editor import CAL_POINTS, Editor, format_value, parse_value
 
@@ -132,6 +132,31 @@ def suggest_tick_value(words: list[tuple[float, float, float, float, str]], x: f
         if d < best_d:
             best, best_d = text, d
     return best
+
+
+def insert_index(points: list[Point], x: float, y: float) -> int | None:
+    """Where a point at (x, y) goes in a series kept in its own order (a loop): right after the nearest
+    point, or right before it when (x, y) lies along the segment coming into that point (and not along
+    the one leaving it). None (append) for an empty series."""
+    if not points:
+        return None
+    n = len(points)
+    k = min(range(n), key=lambda i: math.hypot(points[i].x - x, points[i].y - y))
+
+    def along(a: Point, b: Point) -> float | None:
+        """Distance from (x, y) to segment a-b if (x, y) projects inside it, else None."""
+        dx, dy = b.x - a.x, b.y - a.y
+        sq = dx * dx + dy * dy
+        if sq == 0:
+            return None
+        t = ((x - a.x) * dx + (y - a.y) * dy) / sq
+        return math.hypot(a.x + t * dx - x, a.y + t * dy - y) if 0 < t < 1 else None
+
+    d_in = along(points[k - 1], points[k]) if k > 0 else None
+    d_out = along(points[k], points[k + 1]) if k + 1 < n else None
+    if d_in is not None and (d_out is None or d_in < d_out):
+        return k          # between points k-1 and k
+    return k + 1          # after the nearest point
 
 
 def _xy(p) -> tuple[float, float]:
@@ -860,7 +885,16 @@ class BoxTool(Tool):
 
 
 class CalibrateTool(Tool):
-    """Guided X1 -> X2 -> Y1 -> Y2: click a tick, type its value."""
+    """Guided X1 -> X2 -> Y1 -> Y2: click a tick, type its value.
+
+    The point the next click places (:attr:`step`) is worked out from the figure's calibration every time,
+    never counted by the tool: it is the first of X1..Y2 not placed yet. So undo and redo (Ctrl+Z after X2
+    goes back to X2) and switching between figures always leave the tool on the right point.
+
+    Starting over ("Calibrate again from X1", or a click once all four are placed) waits for the new X1:
+    placing it replaces the old calibration in one undo step (scales kept), then X2..Y2 follow as usual.
+    Cancelling the value, undoing, or going to another figure or mode drops a pending start-over.
+    """
 
     mode = Mode.CALIBRATE
     cursor = Qt.CursorShape.CrossCursor
@@ -874,29 +908,47 @@ class CalibrateTool(Tool):
 
     def __init__(self, view):
         super().__init__(view)
-        self.step: int | None = 0
-        self.figure_id: str | None = None   # the figure `step` refers to
+        self.restart_figure: str | None = None   # id of the figure waiting for a new X1 (start over)
 
     def activate(self):
-        self.restart_at_first_missing()
+        self.restart_figure = None
 
-    def restart_at_first_missing(self):
+    def start_over(self) -> None:
+        """The next click places a new X1, which replaces the selected figure's whole calibration."""
         fig = self.editor.current_figure
-        self.figure_id = fig.id if fig else None
-        cal = fig.calibration if fig else None
-        missing = [i for i, n in enumerate(CAL_POINTS) if cal is None or getattr(cal, n) is None]
-        self.step = missing[0] if missing else None
+        self.restart_figure = fig.id if fig is not None else None
+
+    def forget_start_over(self, fig: Figure | None = None) -> None:
+        """Drop a pending start-over (of `fig`, or of whichever figure)."""
+        if fig is None or self.restart_figure == fig.id:
+            self.restart_figure = None
+
+    @property
+    def step(self) -> int | None:
+        """Index in CAL_POINTS of the point the next click places, from the selected figure's calibration:
+        the first one not placed yet (0 while starting over), None when all four are placed."""
+        fig = self.editor.current_figure
+        if fig is None:
+            return 0
+        if self.restart_figure == fig.id:
+            return 0
+        cal = fig.calibration
+        return next((i for i, n in enumerate(CAL_POINTS) if getattr(cal, n) is None), None)
 
     def hint(self):
         fig = self.view.current_figure_on_page()
         if fig is None:
             return "Select a figure on this page first (or draw a box around one)."
-        if self.step is None:
+        step = self.step
+        if step is None:
             problem = fig.calibration.problem()
             if problem:
                 return f"Calibration problem: {problem} Drag a marker to fix it, or click to start over at X1."
             return "Axes calibrated. Drag a marker to fine-tune it, or click to start over at X1."
-        return self.PROMPTS[CAL_POINTS[self.step]]
+        if self.restart_figure == fig.id and fig.calibration.x1 is not None:
+            return ("Starting over: click a labeled tick mark on the x-axis (X1). It replaces the old calibration "
+                    "(Ctrl+Z brings that back).")
+        return self.PROMPTS[CAL_POINTS[step]]
 
     def press(self, pos, mods):
         v = self.view
@@ -905,7 +957,6 @@ class CalibrateTool(Tool):
             under = v.figure_at(pos)
             if under is not None:
                 v.editor.select_figure(under)
-                self.restart_at_first_missing()
                 v.refresh_hint()
             else:
                 v.message.emit("Select a figure on this page first (or draw a box around one).")
@@ -920,22 +971,24 @@ class CalibrateTool(Tool):
             under = v.figure_at(pos)
             if under is not None:
                 v.editor.select_figure(under)
-                self.restart_at_first_missing()
                 v.refresh_hint()
                 return None
             v.message.emit("That's outside the selected figure. Click a tick mark on its axes.")
             return None
-        if self.step is None:
-            self.step = 0
+        if self.step is None:     # all four placed: a click starts over at X1 (only once X1 is typed)
+            self.start_over()
+            self.place(fig, pos, cancel_start_over=True)
+            return None
         self.place(fig, pos)
         return None
 
-    def place(self, fig: Figure, pos: QPointF) -> None:
+    def place(self, fig: Figure, pos: QPointF, cancel_start_over: bool = False) -> None:
         """Place the current step's point at `pos`: ask its value, then move on to the next one."""
         v = self.view
-        if self.step is None:
+        step = self.step
+        if step is None:
             return
-        name = CAL_POINTS[self.step]
+        name = CAL_POINTS[step]
         suggestion = v.suggest_value(pos, name[0])
         temp = CalMarkerItem(name, None)
         temp.setPos(pos)
@@ -946,10 +999,18 @@ class CalibrateTool(Tool):
             if temp.scene() is not None:
                 v.scene().removeItem(temp)
         if value is None:
+            if cancel_start_over:
+                self.forget_start_over(fig)
             v.refresh_hint()
             return
-        v.place_calibration_point(name, pos, value, fig)
-        self.step = self.step + 1 if self.step < 3 else None
+        if self.restart_figure == fig.id:
+            self.restart_figure = None
+            old = fig.calibration
+            x, y = _xy(pos)
+            fresh = Calibration(x1=AxisPoint(x, y, float(value)), x_scale=old.x_scale, y_scale=old.y_scale)
+            self.editor.set_calibration(fig, fresh, "Calibrate again from X1")
+        else:
+            v.place_calibration_point(name, pos, value, fig)
         if self.step is None and not fig.calibration.problem() and v.auto_advance:
             v.message.emit("Axes calibrated. Click on the data to add points.")
             v.set_mode(Mode.POINTS)
@@ -990,7 +1051,8 @@ class PointsTool(Tool):
                 if not v.is_selected(p):
                     v.set_selection([(fig, s, p)])
                 return _PointDrag(v, fig, [(s, q) for f, s, q in v.selection if f is fig], pos)
-        point = v.add_point(pos, fig)
+        ctrl = bool(mods & Qt.KeyboardModifier.ControlModifier)
+        point = v.add_point(pos, fig, insert_near=ctrl)
         if point is None:
             under = v.figure_at(pos)
             if under is not None and under is not fig:
@@ -1356,9 +1418,14 @@ class PageView(QGraphicsView):
         x, y = _xy(pos)
         self.editor.set_calibration_point(fig, name, AxisPoint(x, y, float(value)))
 
-    def add_point(self, pos, fig: Figure | None = None, series: Series | None = None) -> Point | None:
+    def add_point(self, pos, fig: Figure | None = None, series: Series | None = None,
+                  insert_near: bool = False) -> Point | None:
         """Add a point at page position `pos` to `series` (default: the active series of the selected
-        figure, created if there is none). None if the position isn't inside/near the figure's box."""
+        figure, created if there is none). None if the position isn't inside/near the figure's box.
+
+        New points go at the end (click order). With `insert_near` (Ctrl+click next to another point) and a
+        series that keeps its point order (``sort_by_x`` False, a loop), the point goes in next to the
+        nearest point instead, see :func:`insert_index`."""
         fig = fig or self.editor.current_figure
         if fig is None:
             return None
@@ -1368,7 +1435,8 @@ class PageView(QGraphicsView):
         if not Rect(r.x0 - m, r.y0 - m, r.x1 + m, r.y1 + m).contains(x, y):
             return None
         series = series or self.editor.active_series(fig) or self.editor.add_series(fig)
-        return self.editor.add_point(fig, series, Point(x, y))
+        index = insert_index(series.points, x, y) if insert_near and not series.sort_by_x else None
+        return self.editor.add_point(fig, series, Point(x, y), index)
 
     def delete_point_at(self, pos) -> bool:
         hit = self.point_at(QPointF(*_xy(pos)))
@@ -1560,6 +1628,9 @@ class PageView(QGraphicsView):
         self.refresh_hint()
 
     def _on_calibration(self, fig: Figure):
+        cal_tool = self._tools[Mode.CALIBRATE]
+        if isinstance(cal_tool, CalibrateTool):
+            cal_tool.forget_start_over(fig)   # undo/redo or an edit elsewhere: the step follows the figure
         self.rebuild_figure(fig)
 
     def _on_current(self):
@@ -1567,8 +1638,8 @@ class PageView(QGraphicsView):
             self.rebuild_figure(fig)
         cal_tool = self._tools[Mode.CALIBRATE]
         fig = self.editor.current_figure
-        if isinstance(cal_tool, CalibrateTool) and cal_tool.figure_id != (fig.id if fig else None):
-            cal_tool.restart_at_first_missing()   # a different figure: continue where it left off
+        if isinstance(cal_tool, CalibrateTool) and cal_tool.restart_figure != (fig.id if fig else None):
+            cal_tool.forget_start_over()      # a different figure: it continues where it left off
         self.refresh_hint()
 
     def _build(self, fig: Figure) -> None:

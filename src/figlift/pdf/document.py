@@ -84,28 +84,48 @@ class PdfDocument:
         return out
 
     def caption_for(self, page: int, rect: tuple[float, float, float, float]) -> str:
-        """The "Figure N ..." caption closest to a figure box: below it first, then above. "" if none."""
-        x0, y0, x1, y1 = rect
-        best, best_d = "", float("inf")
+        """The caption ("Figure N. ...") of the figure in a box, as one line of text; "" if none.
+
+        Captions are told from body text that merely mentions a figure ("Fig. 1 shows ...") by their
+        label: "Fig. N" / "Figure N" followed by ".", ":", "|" or a capitalised description, printed bold
+        or in another font or size than the body text, or starting a paragraph (see `_captions`). The
+        caption of the figure holding the box wins: the nearest one below the figure (a panel box inside
+        a bigger picture uses the whole picture), with no body text in between, in the same column; else
+        the nearest above; else one beside it.
+        """
         pg = self._doc[page]
-        for b in pg.get_text("blocks"):
-            if b[6] != 0 or not CAPTION_RE.match(b[4]):
-                continue
-            bx0, by0, bx1, by1 = pymupdf.Rect(b[:4]) * pg.rotation_matrix
-            overlap = min(bx1, x1) - max(bx0, x0)
-            if overlap < 0.3 * min(bx1 - bx0, x1 - x0):  # not in the figure's column
-                continue
-            if y0 - 5 <= by0 <= y1 + 5:
-                d = 0.0                      # the box includes the caption, or it starts right below
-            elif by0 > y1:
-                d = by0 - y1                 # below the figure (the usual place)
-            elif by1 < y0:
-                d = (y0 - by1) * 1.5         # above it; slightly less likely
+        caps = _captions(pg)
+        if not caps:
+            return ""
+        x0, y0, x1, y1 = rect
+        ex0, ey0, ex1, ey1 = _figure_extent(pg, rect)
+        lines = _visual_lines(pg)
+        body = _body_style(lines)
+
+        def body_between(top: float, bottom: float) -> bool:
+            for ln in lines:
+                if ln.style == body and top + 1 < ln.cy < bottom - 1 and \
+                        min(ln.x1, x1) - max(ln.x0, x0) > 0.3 * min(ln.x1 - ln.x0, x1 - x0):
+                    return True
+            return False
+
+        below, above, beside = [], [], []
+        for cap in caps:
+            overlap = max(min(cx1, x1) - max(cx0, x0) for cx0, _, cx1, _ in cap.parts)
+            if overlap < 0.3 * min(min(cx1 - cx0 for cx0, _, cx1, _ in cap.parts), x1 - x0):
+                continue                     # not in the figure's column
+            if cap.y0 >= ey1 - 5:
+                if not body_between(ey1, cap.y0):
+                    below.append((cap.y0 - ey1, cap.text))
+            elif cap.y1 <= ey0 + 5:
+                if not body_between(cap.y1, ey0):
+                    above.append((ey0 - cap.y1, cap.text))
             else:
-                continue
-            if d < best_d:
-                best, best_d = " ".join(b[4].split()), d
-        return best
+                beside.append((abs(cap.y0 - y0), cap.text))
+        for group in (below, above, beside):
+            if group:
+                return min(group)[1]
+        return ""
 
     def doi(self) -> str:
         """DOI from the metadata, else the first one printed on the first two pages."""
@@ -122,6 +142,237 @@ class PdfDocument:
 
     def title(self) -> str:
         return str((self._doc.metadata or {}).get("title") or "").strip()
+
+
+# ---------------------------------------------------------------------- captions
+_CAPTION_START = re.compile(r"^\s*(?P<label>(?:fig(?:ure)?|FIG(?:URE)?)\.?\s*S?\d+[A-Za-z]?)"
+                            r"(?P<sep>\s*[.:|]|\s+(?=[A-Z(\[]))", re.I)
+_BOLD_FONT = re.compile(r"bold|black|heavy|smbd|semi|demi|bd\b", re.I)
+_SOFT_HYPHEN = "\u00ad"
+
+
+@dataclass
+class _Line:
+    """One printed line of text (fragments split off by superscripts joined back), page coordinates."""
+
+    x0: float
+    y0: float
+    x1: float
+    y1: float
+    spans: list                      # [(text, font, size, bold, x0, x1)] left to right
+
+    @property
+    def cy(self) -> float:
+        return (self.y0 + self.y1) / 2
+
+    @property
+    def h(self) -> float:
+        return self.y1 - self.y0
+
+    @property
+    def text(self) -> str:
+        out = ""
+        prev_x1 = None
+        for t, _f, size, _b, sx0, sx1 in self.spans:
+            gap = prev_x1 is not None and sx0 - prev_x1 > 0.15 * size
+            if gap and not out.endswith(" ") and not t.startswith(" "):
+                out += " "
+            out += t
+            prev_x1 = sx1
+        return out
+
+    @property
+    def size(self) -> float:
+        """The size most of the characters are printed in."""
+        sizes: dict[float, int] = {}
+        for t, _f, s, _b, _x0, _x1 in self.spans:
+            sizes[round(s, 1)] = sizes.get(round(s, 1), 0) + len(t.strip())
+        return max(sizes, key=sizes.get) if sizes else 0.0
+
+    @property
+    def style(self) -> tuple[str, float]:
+        """(font, size) most of the characters are printed in."""
+        styles: dict[tuple[str, float], int] = {}
+        for t, f, s, _b, _x0, _x1 in self.spans:
+            key = (f, round(s, 1))
+            styles[key] = styles.get(key, 0) + len(t.strip())
+        return max(styles, key=styles.get) if styles else ("", 0.0)
+
+
+def _visual_lines(pg) -> list[_Line]:
+    """Every horizontal text line on the page in displayed coordinates. A superscript or a symbol in
+    another font can end up in a block of its own: pieces side by side on one baseline are joined."""
+    m = pg.rotation_matrix
+    raw: list[_Line] = []
+    for b in pg.get_text("dict")["blocks"]:
+        if b.get("type") != 0:
+            continue
+        for ln in b["lines"]:
+            d = pymupdf.Point(ln["dir"]) * pymupdf.Matrix(m.a, m.b, m.c, m.d, 0, 0)
+            if abs(d.y) > 0.2 * max(abs(d.x), 1e-9) or d.x <= 0:
+                continue                 # vertical text (axis titles)
+            spans = []
+            for s in ln["spans"]:
+                if not s["text"]:
+                    continue
+                r = pymupdf.Rect(s["bbox"]) * m
+                bold = bool(s["flags"] & 16) or bool(_BOLD_FONT.search(s["font"]))
+                spans.append((s["text"], s["font"], float(s["size"]), bold, r.x0, r.x1))
+            if not spans:
+                continue
+            r = pymupdf.Rect(ln["bbox"]) * m
+            raw.append(_Line(r.x0, r.y0, r.x1, r.y1, sorted(spans, key=lambda t: t[4])))
+    raw.sort(key=lambda a: (round(a.cy), a.x0))
+    out: list[_Line] = []
+    for a in sorted(raw, key=lambda q: q.x0):
+        for b in out:
+            ov = min(a.y1, b.y1) - max(a.y0, b.y0)
+            if ov > 0.5 * min(a.h, b.h) and -1.0 < a.x0 - b.x1 < 3.0:
+                b.spans += a.spans
+                b.x1 = max(b.x1, a.x1)
+                b.y0, b.y1 = min(a.y0, b.y0), max(a.y1, b.y1)
+                break
+        else:
+            out.append(_Line(a.x0, a.y0, a.x1, a.y1, list(a.spans)))
+    out.sort(key=lambda q: (q.y0, q.x0))
+    return out
+
+
+def _body_style(lines: list[_Line]) -> tuple[str, float]:
+    """The (font, size) most of the page's text is printed in."""
+    count: dict[tuple[str, float], int] = {}
+    for ln in lines:
+        for t, f, s, _b, _x0, _x1 in ln.spans:
+            count[(f, round(s, 1))] = count.get((f, round(s, 1)), 0) + len(t.strip())
+    return max(count, key=count.get) if count else ("", 0.0)
+
+
+@dataclass
+class _Caption:
+    text: str
+    parts: list                      # column pieces: (x0, y0, x1, y1)
+    y0: float
+    y1: float
+
+
+def _join_lines(texts: list[str]) -> str:
+    """Lines of a paragraph as one string: soft hyphens removed, words broken at a line end joined
+    ("poly-" + "mer" -> "polymer"), compound words keep their hyphen ("PFOA-" + "free" stays)."""
+    out = ""
+    for t in texts:
+        t = " ".join(t.split())
+        if not t:
+            continue
+        if not out:
+            out = t
+        elif out.endswith(_SOFT_HYPHEN):
+            out = out[:-1] + t
+        elif out.endswith(("-", "\u2010")) and len(out) > 1:
+            if out[-2].islower() and t[0].islower():
+                out = out[:-1] + t
+            else:
+                out += t
+        elif out.endswith(("\u2013", "/")):       # "Brunauer–Emmett–" + "Teller", "and/" + "or"
+            out += t
+        else:
+            out += " " + t
+    return " ".join(out.replace(_SOFT_HYPHEN, "").split())
+
+
+def _captions(pg) -> list[_Caption]:
+    """Figure captions on a page (see PdfDocument.caption_for)."""
+    lines = _visual_lines(pg)
+    body = _body_style(lines)
+    caps: list[_Caption] = []
+    starts = set()
+    for i, ln in enumerate(lines):
+        m = _CAPTION_START.match(ln.text)
+        if not m:
+            continue
+        # the spans holding the label ("Fig. 2" may be one span or "Fig." + " " + "2.")
+        need, covering = len(m.group("label").replace(" ", "")), []
+        for sp in ln.spans:
+            if need <= 0:
+                break
+            if sp[0].strip():
+                covering.append(sp)
+                need -= len(sp[0].replace(" ", ""))
+        label_bold = bool(covering) and all(sp[3] for sp in covering)
+        other_style = ln.style != body and (ln.style[0] != body[0] or abs(ln.style[1] - body[1]) >= 0.4)
+        sep = m.group("sep").strip()
+        above = [o for o in lines[:i] if 0 <= ln.y0 - o.y1 < 0.8 * ln.h and
+                 min(o.x1, ln.x1) - max(o.x0, ln.x0) > 0.3 * (ln.x1 - ln.x0) and abs(o.size - ln.size) < 0.4]
+        if label_bold or other_style or (sep in (".", ":", "|") and not above):
+            starts.add(i)
+    for i in sorted(starts):
+        start = lines[i]
+        size = start.size
+        col = [start.x0, start.x1]
+        texts = [start.text]
+        parts = []
+        top = start.y0
+        cur = start
+        bottom = cur.y1
+
+        def next_line(cur: _Line, col, size: float = size) -> int | None:
+            best = None
+            for k, o in enumerate(lines):
+                if k in starts or o is cur or o.y0 < cur.y0 + 0.5 * cur.h:
+                    continue
+                if not (o.y0 - cur.y1 < 0.8 * max(cur.h, o.h) and abs(o.size - size) < 0.6):
+                    continue
+                if not (col[0] - 3 <= o.x0 <= col[0] + 30 and o.x1 <= col[1] + 40):
+                    continue
+                if best is None or o.y0 < lines[best].y0:
+                    best = k
+            return best
+
+        while True:
+            k = next_line(cur, col)
+            if k is None:
+                break
+            cur = lines[k]
+            col[1] = max(col[1], cur.x1)
+            texts.append(cur.text)
+            bottom = cur.y1
+        parts.append((col[0], top, col[1], bottom))
+        # a caption printed across two columns (Nature): it goes on at the top of the next column
+        if start.style != body:
+            for k, o in enumerate(lines):
+                if k in starts or o.x0 <= col[1] + 3 or abs(o.y0 - start.y0) > 2 or abs(o.size - size) > 0.3 \
+                        or o.style == body:
+                    continue
+                cont, ccol, ctop = [o.text], [o.x0, o.x1], o.y0
+                cur = o
+                while True:
+                    k2 = next_line(cur, ccol)
+                    if k2 is None:
+                        break
+                    cur = lines[k2]
+                    ccol[1] = max(ccol[1], cur.x1)
+                    cont.append(cur.text)
+                texts += cont
+                parts.append((ccol[0], ctop, ccol[1], cur.y1))
+                bottom = max(bottom, cur.y1)
+                break
+        caps.append(_Caption(_join_lines(texts), parts, top, bottom))
+    return caps
+
+
+def _figure_extent(pg, rect) -> tuple[float, float, float, float]:
+    """The box, grown to the pictures it lies on (a panel of a multi-panel image is the whole image)."""
+    x0, y0, x1, y1 = rect
+    m = pg.rotation_matrix
+    page_h = pg.rect.height
+    for info in pg.get_image_info():
+        r = pymupdf.Rect(info["bbox"]) * m
+        if r.is_empty or r.height > 0.9 * page_h:
+            continue
+        ov_w = min(r.x1, rect[2]) - max(r.x0, rect[0])
+        ov_h = min(r.y1, rect[3]) - max(r.y0, rect[1])
+        if ov_w > 0.5 * (rect[2] - rect[0]) and ov_h > 0.5 * (rect[3] - rect[1]):
+            x0, y0, x1, y1 = min(x0, r.x0), min(y0, r.y0), max(x1, r.x1), max(y1, r.y1)
+    return (x0, y0, x1, y1)
 
 
 def sha256(path: str | Path) -> str:

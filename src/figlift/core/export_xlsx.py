@@ -62,6 +62,37 @@ def _clean(text) -> str:
     return ILLEGAL_CHARACTERS_RE.sub("", str(text))
 
 
+# A CSV cell starting with one of these is read as a formula by Excel and LibreOffice ("formula injection")
+_FORMULA_START = ("=", "+", "-", "@", "\t", "\r")
+_PLAIN_NUMBER = re.compile(r"^[+-]?(?:\d+(?:[.,]\d*)?|[.,]\d+)(?:[eE][+-]?\d+)?$")
+
+
+def csv_safe(text) -> str:
+    """A CSV cell that a spreadsheet shows as text, never runs as a formula.
+
+    Text starting with ``=``, ``+``, ``-`` or ``@`` (a series named "=A1+B1", "-dry", "@25 °C") gets an
+    apostrophe in front, the usual way to tell Excel "this is text". Plain numbers ("-5", "+0.5", "-1e-3")
+    are left alone."""
+    s = str(text)
+    if s.startswith(_FORMULA_START) and not _PLAIN_NUMBER.match(s.strip()):
+        return "'" + s
+    return s
+
+
+_CELL_START = re.compile(r"(^|[,;\t]\s*)([=+\-@])")
+
+
+def _csv_safe_line(text: str) -> str:
+    """A "# key: value" comment line made safe: a spreadsheet that opens the CSV splits it at commas (or
+    semicolons), so every piece that would start with a formula character gets an apostrophe."""
+    def fix(m: re.Match) -> str:
+        rest = text[m.end(2) - 1:]
+        piece = re.split(r"[,;\t]", rest, maxsplit=1)[0]
+        return m.group(0) if _PLAIN_NUMBER.match(piece.strip()) else f"{m.group(1)}'{m.group(2)}"
+
+    return _CELL_START.sub(fix, text)
+
+
 def _put(ws, row: int, col: int, value):
     """Write a value; text is written as text even if it starts with "=" (never as a formula)."""
     cell = ws.cell(row=row, column=col)
@@ -186,7 +217,11 @@ def _write_figure_sheet(ws, figure: Figure) -> None:
         cs.marker.size = 7
         cs.marker.graphicalProperties.solidFill = color
         cs.marker.graphicalProperties.line.solidFill = color
-        cs.graphicalProperties.line.noFill = True  # markers only: these are digitized points
+        if s.sort_by_x:
+            cs.graphicalProperties.line.noFill = True  # markers only: these are digitized points
+        else:  # points in their own order (a loop): join them, straight, so the loop shows
+            cs.graphicalProperties.line.solidFill = color
+            cs.graphicalProperties.line.width = 15875  # EMU, 1.25 pt
         cs.smooth = False
         chart.series.append(cs)
 
@@ -304,7 +339,9 @@ def _row_ranges(rows: list[int]) -> str:
 def export_csv(project: Project, figure: Figure, path: str | Path) -> Path:
     """Write one figure's data as CSV: "# key: value" provenance lines, a header row, then the data.
 
-    Columns are the same as on the Excel sheet (x and y per series; shorter series leave blanks). The file
+    Columns are the same as on the Excel sheet (x and y per series; shorter series leave blanks; sorted by
+    x unless the series keeps its point order). Text that a spreadsheet would run as a formula ("=...",
+    "+...", "-...", "@...") gets an apostrophe in front (see :func:`csv_safe`). The file
     is UTF-8 with a byte-order mark so Excel shows the units correctly; read it in Python with
     ``encoding="utf-8-sig"`` and ``comment="#"`` (pandas) or ``comments="#"`` (numpy). Points filled in
     across a crossing (grey italics in Excel) are listed per series in a "# filled in, not read" line.
@@ -337,9 +374,9 @@ def export_csv(project: Project, figure: Figure, path: str | Path) -> Path:
     with path.open("w", encoding="utf-8-sig", newline="") as f:
         for key, value in meta:
             if value not in ("", None):
-                f.write(f"# {key}: {' '.join(str(value).split())}\n")
+                f.write(_csv_safe_line(f"# {key}: {' '.join(str(value).split())}") + "\n")
         w = csv.writer(f)
-        w.writerow(header)
+        w.writerow([csv_safe(h) for h in header])
         for r in range(n):
             w.writerow([repr(c[r]) if r < len(c) else "" for c in columns])
     return path

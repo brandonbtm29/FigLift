@@ -20,6 +20,7 @@ from collections.abc import Callable
 
 from PySide6.QtCore import QObject, Signal
 from PySide6.QtGui import QUndoCommand, QUndoStack
+from PySide6.QtWidgets import QAbstractItemDelegate, QAbstractItemView
 
 from ..core.calibration import AxisPoint, Calibration
 from ..core.model import Figure, Point, Project, Rect, Series
@@ -70,6 +71,24 @@ def _finite(v: float, text: str) -> float:
     if not math.isfinite(v):
         raise ValueError(f"'{text}' is too large.")
     return v
+
+
+def commit_open_editor(view: QAbstractItemView) -> bool:
+    """Commit and close the cell editor still open in a table or list (text being typed in a cell).
+
+    Cells commit on Enter or when the focus leaves them, but Ctrl+S, toolbar buttons, menus and closing
+    the window don't move the focus, so the typed text would be lost. Widgets placed in cells
+    (``setCellWidget``) are not editors and are left alone. True if something was committed."""
+    if view.state() != QAbstractItemView.State.EditingState:
+        return False
+    index = view.currentIndex()
+    editor = view.indexWidget(index) if index.isValid() else None
+    if editor is None:
+        return False
+    view.commitData(editor)  # may rebuild the table (the model changed); the editor then goes with it
+    if view.state() == QAbstractItemView.State.EditingState and view.indexWidget(view.currentIndex()) is editor:
+        view.closeEditor(editor, QAbstractItemDelegate.EndEditHint.NoHint)
+    return True
 
 
 def format_value(v: float) -> str:
@@ -390,10 +409,12 @@ class Editor(QObject):
         self._push(f"Delete {series.name}", do, undo)
 
     def set_series_props(self, fig: Figure, series: Series, **props) -> None:
-        """Change name, color and/or marker."""
-        allowed = {"name", "color", "marker", "notes"}
+        """Change name, color, marker, notes and/or sort_by_x (False keeps the point order, for loops)."""
+        allowed = {"name", "color", "marker", "notes", "sort_by_x"}
         if set(props) - allowed:
             raise ValueError(f"Unknown series fields: {set(props) - allowed}")
+        if "sort_by_x" in props:
+            props["sort_by_x"] = bool(props["sort_by_x"])
         old = {k: getattr(series, k) for k in props}
         if old == props:
             return
@@ -405,13 +426,22 @@ class Editor(QObject):
                 self.seriesChanged.emit(fig)
             return f
 
-        what = "Rename series" if set(props) == {"name"} else "Change series style"
+        if set(props) == {"name"}:
+            what = "Rename series"
+        elif set(props) == {"sort_by_x"}:
+            what = "Sort points by x" if props["sort_by_x"] else "Keep point order"
+        else:
+            what = "Change series style"
         self._push(what, setter(dict(props)), setter(old))
 
     # ------------------------------------------------------------------ points
-    def add_point(self, fig: Figure, series: Series, point: Point) -> Point:
+    def add_point(self, fig: Figure, series: Series, point: Point, index: int | None = None) -> Point:
+        """Append `point` to `series` (or insert it at `index` in the stored order)."""
         def do():
-            series.points.append(point)
+            if index is None:
+                series.points.append(point)
+            else:
+                series.points.insert(max(0, min(index, len(series.points))), point)
             self.pointsChanged.emit(fig, series)
 
         def undo():

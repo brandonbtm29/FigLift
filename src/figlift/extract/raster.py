@@ -20,6 +20,10 @@ Steps
    the data point; hollow symbols are filled first; overlapping symbols are split). **Lines** are
    followed column by column with continuity, and crossings are bridged
    (:mod:`figlift.extract.crossings`): bridged points are flagged ``filled``.
+7. **Line output** (:func:`_polyline_out`): smoothed and thinned, then steps back in x left by the walk
+   are removed (:func:`_forward_x`; real turn-backs such as loops stay), and every filled point is put
+   exactly on the straight line between the nearest clean points before and after it
+   (:func:`_fill_on_secant`).
 
 Numbers come from geometry only. Every candidate is shown over the figure for review before it becomes a
 series (see :func:`figlift.extract.base.accept`).
@@ -45,6 +49,7 @@ MAX_PIXELS = 4_000_000       # renders are scaled down to stay under this many p
 DEFAULT_STEP_PT = 2.0        # lines: at most this far between output points (points)
 SIMPLIFY_PT = 0.05           # lines: drop points closer than this to the simplified curve (points)
 GAP_PT = 4.0                 # lines: a jump longer than this between traced points is a gap, not filled in
+BACK_STEP_PT = 3.0           # lines: a step back in x shorter than this is tracing noise and is removed
 
 
 # ---------------------------------------------------------------------- colour helpers
@@ -1419,6 +1424,173 @@ def _polyline_out(xs, ys, filled, step_pt: float | None, simplify_pt: float, sca
     return out_x, out_y, out_f
 
 
+def _fill_on_secant(xs, ys, filled) -> tuple[list[float], list[float]]:
+    """Put every filled point exactly on the straight line between the nearest clean output points
+    before and after its stretch (the secant the user is promised), after smoothing and thinning moved
+    the clean points a little.
+
+    Flat stretches keep their x and take y from the line; steep or turning stretches (traced row by row)
+    are spread along the line by their position along the path. A stretch with no clean point on one side
+    is left as it is (it can't be bridged)."""
+    xs, ys = [float(v) for v in xs], [float(v) for v in ys]
+    n = len(xs)
+    i = 0
+    while i < n:
+        if not filled[i]:
+            i += 1
+            continue
+        j = i
+        while j + 1 < n and filled[j + 1]:
+            j += 1
+        if i > 0 and j + 1 < n:
+            px, py, qx, qy = xs[i - 1], ys[i - 1], xs[j + 1], ys[j + 1]
+            dx, dy = qx - px, qy - py
+            inner = xs[i:j + 1]
+            lo, hi = min(px, qx), max(px, qx)
+            ordered = all((b - a) * dx >= 0 for a, b in zip([px, *inner], [*inner, qx]))
+            if abs(dx) >= abs(dy) and dx != 0 and ordered and all(lo <= x <= hi for x in inner):
+                for k in range(i, j + 1):
+                    ys[k] = py + dy * (xs[k] - px) / dx
+            else:
+                path_x, path_y = [px, *inner, qx], [py, *ys[i:j + 1], qy]
+                cum = np.concatenate([[0.0], np.cumsum(np.hypot(np.diff(path_x), np.diff(path_y)))])
+                total = float(cum[-1])
+                for k in range(i, j + 1):
+                    t = float(cum[k - i + 1]) / total if total > 0 else (k - i + 1) / (j - i + 2)
+                    xs[k], ys[k] = px + t * dx, py + t * dy
+        i = j + 1
+    return xs, ys
+
+
+def _near_fraction(pts: np.ndarray, line: np.ndarray, near: float) -> float:
+    """Share of `pts` lying within `near` of the polyline `line`."""
+    if len(pts) == 0:
+        return 0.0
+    if len(line) == 0:
+        return 0.0
+    if len(line) == 1:
+        d = np.hypot(pts[:, 0] - line[0, 0], pts[:, 1] - line[0, 1])
+    else:
+        d = _dist_to_polyline(pts, line)
+    return float(np.mean(d <= near))
+
+
+def _jumps(pts) -> bool:
+    """Does the path through `pts` (x, y, filled) make a jump (a step longer than GAP_PT)?"""
+    return any(math.hypot(q[0] - p[0], q[1] - p[1]) > GAP_PT for p, q in zip(pts, pts[1:]))
+
+
+def _followed(pts, span: float) -> bool:
+    """At least three clean points, spread over `span` or more in x."""
+    clean = [p[0] for p in pts if not p[2]]
+    return len(clean) >= 3 and max(clean) - min(clean) >= span
+
+
+def _forward_x(xs, ys, filled, near: float, small: float = BACK_STEP_PT, eps: float = 1e-6):
+    """Remove the steps back in x that tracing leaves on an ordinary curve y(x), keep real turn-backs.
+
+    Walking along the trace, an *excursion* is a run of points behind the furthest x reached so far.
+
+    * Shallow ones (less than `small` points back, e.g. where the walk switches between column and row
+      runs on a steep stretch) are removed: whichever is shorter, the excursion or the points just before
+      it that it overlaps (at the start or end of the trace, the one that clearly reaches further).
+    * Deeper ones are removed only when they retrace the curve: the trace went past the end of a stroke
+      and came back along it (a hook at either end), or went down a branch and back up the same way.
+      The copy that runs backward is dropped. A jump back at an end of the trace (a bridge into another
+      curve, fewer than three clean points followed backward) is dropped too.
+    * Anything else is a real turn-back (a loop, a curve bending back) and stays as traced.
+
+    Page coordinates in and out; `near` is how close (points) two passes along one stroke lie."""
+    pts = [(float(x), float(y), bool(f)) for x, y, f in zip(xs, ys, filled)]
+    if len(pts) < 3:
+        return [p[0] for p in pts], [p[1] for p in pts], [p[2] for p in pts]
+
+    def arr(seq):
+        return np.array([(p[0], p[1]) for p in seq], float).reshape(-1, 2)
+
+    def furthest(lo: int, hi: int) -> int | None:
+        return max(range(lo, hi), key=lambda q: pts[q][0], default=None)
+
+    seg_start = 0                     # after a real turn-back the check starts afresh
+    k, fi, guard = 0, None, 0
+    while k < len(pts) and guard < 4 * len(xs) + 100:
+        guard += 1
+        if fi is None or pts[k][0] >= pts[fi][0] - eps:
+            if fi is None or pts[k][0] > pts[fi][0]:
+                fi = k                 # the furthest point so far
+            k += 1
+            continue
+        top = pts[fi][0]
+        a = b = k
+        while b + 1 < len(pts) and pts[b + 1][0] < top - eps:
+            b += 1
+        exc = pts[a:b + 1]
+        x_min = min(p[0] for p in exc)
+        s = a - 1                      # the points just before the excursion that it overlaps in x
+        while s - 1 >= seg_start and pts[s - 1][0] >= x_min - eps:
+            s -= 1
+        if top - x_min < small:
+            # at an end of the trace keep the copy that clearly reaches further, else the longer one
+            reach = 0.5
+            if s == seg_start and x_min < min(p[0] for p in pts[s:a]) - reach:
+                drop_before = True
+            elif b == len(pts) - 1 and top > max(p[0] for p in exc) + reach:
+                drop_before = False
+            else:
+                drop_before = a - s < b - a + 1
+            if drop_before:
+                del pts[s:a]
+                k = s
+            else:
+                del pts[a:b + 1]
+            fi = furthest(seg_start, k)
+            continue
+        m = a + min(range(len(exc)), key=lambda q: exc[q][0])
+        back = pts[fi:m]               # from the furthest point back to the turn
+        ret = pts[m:min(len(pts), b + 1 + 3)]
+        # the way back counts as retraced only if the trace comes forward again at least as far
+        reach = max(p[0] for p in ret) >= top - 0.5 * near
+        if len(back) and reach and _near_fraction(arr(back), arr(ret), near) >= 0.6:
+            del pts[fi:m]              # went down a branch (or past an end) and came back the same way
+            k = fi
+            fi = furthest(seg_start, k)
+            continue
+        if b == len(pts) - 1:          # the trace ends behind its furthest point: a hook at the end?
+            if m < b and _near_fraction(arr(pts[m + 1:]), arr(pts[fi:m + 1]), near) >= 0.6:
+                del pts[m + 1:]        # it turned and came back along the stroke: drop the way back
+                k = a
+                continue
+            if _near_fraction(arr(exc), arr(pts[seg_start:a]), near) >= 0.6:
+                del pts[a:]            # it ran past the end and came back along the stroke
+                continue
+        if s == seg_start and max(p[0] for p in exc) >= top - 0.5 * near and \
+                _near_fraction(arr(pts[s:a]), arr(exc), near) >= 0.6:
+            del pts[s:a]               # a hook at the start
+            k = s
+            fi = furthest(seg_start, k)
+            continue
+        # a jump back at either end of the trace (a bridge into another curve, a stray stub) is not a
+        # turn-back: that follows the curve backward with at least three clean points over `small` or more
+        if b == len(pts) - 1 and _jumps(pts[a - 1:]) and \
+                not _followed([p for p in exc if p[0] < top - small], small):
+            del pts[a:]
+            continue
+        if s == seg_start and _jumps(pts[s:a + 1]) and \
+                not _followed([p for p in pts[s:a] if p[0] > x_min + small], small):
+            del pts[s:a]
+            k = s
+            fi = furthest(seg_start, k)
+            continue
+        seg_start, k, fi = b, b + 1, b  # a real turn-back: keep it
+    while pts and pts[0][2]:           # filled points belong between clean ones, never at an end
+        del pts[0]
+    while pts and pts[-1][2]:
+        del pts[-1]
+    if len(pts) < 2:
+        return [float(x) for x in xs], [float(y) for y in ys], [bool(f) for f in filled]
+    return [p[0] for p in pts], [p[1] for p in pts], [p[2] for p in pts]
+
+
 # ---------------------------------------------------------------------- tracing one colour
 def _chains(tracer: cx.CurveTracer) -> tuple[np.ndarray, np.ndarray]:
     """Simple chains of runs (each linked to exactly one run on each side): chain id and length."""
@@ -1606,6 +1778,9 @@ def _trace_color(sc: _Scene, rgb: np.ndarray, kind: str = AUTO, seed=None, toler
             continue
         px, py, pf = _trim_caps(*sc.to_page(tr.xs, tr.ys), tr.filled, 0.5 * t / s)
         ox, oy, of = _polyline_out(px, py, pf, x_step_pt, simplify_pt, s)
+        ox, oy, of = _forward_x(ox, oy, of, near=max(1.2, 1.5 * t / s))
+        if bridge == cx.SECANT:
+            ox, oy = _fill_on_secant(ox, oy, of)
         notes = []
         if tr.n_bridges:
             notes.append(f"bridged {tr.n_bridges} crossing{'s' if tr.n_bridges > 1 else ''} "

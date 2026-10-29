@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
+    QMenu,
     QPlainTextEdit,
     QPushButton,
     QSplitter,
@@ -45,7 +46,7 @@ from PySide6.QtWidgets import (
 from ..core.calibration import LINEAR, LOG
 from ..core.model import MANUAL, MARKERS, Figure, Series
 from .auto_panel import AutoPanel
-from .editor import CAL_POINTS, Editor, format_value, parse_value
+from .editor import CAL_POINTS, Editor, commit_open_editor, format_value, parse_value
 from .page_view import FILLED_TIP, marker_path
 
 OK_COLOR = "#2e7d32"
@@ -57,6 +58,10 @@ METHOD_TAGS = {  # series.method -> (short tag, tooltip)
     "raster": ("image", "Traced from the figure's image (pixels)"),
 }
 TABS = {"details": 0, "axes": 1, "data": 2, "auto": 3}
+KEEP_ORDER = "Keep point order (loops)"
+KEEP_ORDER_TIP = ("List and export this series' points in the order they were clicked or traced, instead of "
+                  "sorted by x: for curves that loop back, such as hysteresis or cyclic tests. Ctrl+click "
+                  "next to a point then adds the new point right after it.")
 
 
 def dot_icon(color: str, size: int = 12) -> QIcon:
@@ -282,6 +287,8 @@ class FigurePanel(QWidget):
         lay.addWidget(self.cal_resolution)
         row = QHBoxLayout()
         self.recal_btn = QPushButton("Calibrate again from X1")
+        self.recal_btn.setToolTip("Place X1, X2, Y1 and Y2 again. The old calibration stays until you place the "
+                                  "new X1 (Ctrl+Z brings it back).")
         self.recal_btn.clicked.connect(self.recalibrateRequested)
         row.addWidget(self.recal_btn)
         row.addStretch(1)
@@ -314,6 +321,8 @@ class FigurePanel(QWidget):
         self.series_table.setMaximumHeight(150)
         self.series_table.itemSelectionChanged.connect(self._series_selected)
         self.series_table.itemChanged.connect(self._series_renamed)
+        self.series_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.series_table.customContextMenuRequested.connect(self._series_menu)
         lay.addWidget(self.series_table)
         row = QHBoxLayout()
         self.add_series_btn = QPushButton("Add series")
@@ -325,6 +334,11 @@ class FigurePanel(QWidget):
         row.addWidget(self.remove_series_btn)
         row.addStretch(1)
         lay.addLayout(row)
+
+        self.keep_order = QCheckBox(KEEP_ORDER)
+        self.keep_order.setToolTip(KEEP_ORDER_TIP)
+        self.keep_order.toggled.connect(self._keep_order_toggled)
+        lay.addWidget(self.keep_order)
 
         head = QHBoxLayout()
         self.data_title = QLabel()
@@ -568,7 +582,8 @@ class FigurePanel(QWidget):
                 name = QTableWidgetItem(s.name)
                 name.setData(Qt.ItemDataRole.UserRole, s.id)
                 tag, tip = METHOD_TAGS.get(s.method, (s.method, s.method))
-                name.setToolTip(f"{tip}.\n{s.notes}".strip() if s.notes else f"{tip}.")
+                order = "" if s.sort_by_x else "\nPoints kept in their own order (a loop), not sorted by x."
+                name.setToolTip((f"{tip}.\n{s.notes}".strip() if s.notes else f"{tip}.") + order)
                 if s is active:
                     f = name.font()
                     f.setBold(True)
@@ -610,6 +625,10 @@ class FigurePanel(QWidget):
         fig = self.figure
         series = self.editor.active_series(fig) if fig else None
         table = self.data_table
+        self.keep_order.blockSignals(True)
+        self.keep_order.setChecked(series is not None and not series.sort_by_x)
+        self.keep_order.setEnabled(series is not None)
+        self.keep_order.blockSignals(False)
         if fig is None or series is None:
             table.setRowCount(0)
             self.data_title.setText("Data")
@@ -641,24 +660,26 @@ class FigurePanel(QWidget):
                 item.setForeground(grey if filled else normal)
                 item.setToolTip(FILLED_TIP if filled else "")
         table.setUpdatesEnabled(True)
+        order = "Sorted by x." if series.sort_by_x else "In point order (clicked or traced), not sorted."
         if n and not values:
             self.data_note.setText("Calibrate the axes to see the values of these points.")
         elif not n:
             self.data_note.setText("Choose Add points in the toolbar and click on the data, or use the Auto tab.")
         elif n_filled:
-            self.data_note.setText(f"Sorted by x. The {n_filled} value{'s' if n_filled != 1 else ''} in grey "
+            self.data_note.setText(f"{order} The {n_filled} value{'s' if n_filled != 1 else ''} in grey "
                                    "italics were filled in across a crossing, not read from the figure "
                                    "(drawn hollow on the page). Move one to place it yourself.")
         else:
-            self.data_note.setText("Sorted by x. Values update when you move points or change the calibration.")
+            self.data_note.setText(f"{order} Values update when you move points or change the calibration.")
         self.copy_btn.setEnabled(bool(values))
 
     # ================================================================== edits
     def commit_pending_edits(self) -> None:
-        """Commit the text field the user is still typing in.
+        """Commit what the user is still typing: a text field (label, caption, axis titles and units) or a
+        table cell (series name, calibration value, a candidate's name in the Auto tab).
 
-        Fields commit on Enter or when focus leaves them, but Ctrl+S, toolbar buttons and closing the
-        window don't move the focus: call this before saving, exporting or asking to save."""
+        Fields and cells commit on Enter or when focus leaves them, but Ctrl+S, toolbar buttons, menus and
+        closing the window don't move the focus: call this before saving, exporting or asking to save."""
         fields = {"label": (self.label_edit, lambda: self.label_edit.text()),
                   "caption": (self.caption_edit, lambda: self.caption_edit.toPlainText().strip())}
         for name, edit in self.axis_edits.items():
@@ -666,6 +687,9 @@ class FigurePanel(QWidget):
         for name, (widget, text) in fields.items():
             if widget.hasFocus():
                 self._commit_text(name, text())
+        for table in (self.series_table, self.cal_table):
+            commit_open_editor(table)
+        self.auto.commit_pending_edits()
 
     def _commit_text(self, field: str, text: str) -> None:
         fig = self.figure
@@ -739,6 +763,36 @@ class FigurePanel(QWidget):
             return
         if name != s.name:
             self.editor.set_series_props(fig, s, name=name)
+
+    def _keep_order_toggled(self, on: bool) -> None:
+        fig = self.figure
+        s = self.editor.active_series(fig) if fig else None
+        if fig is not None and s is not None and s.sort_by_x == on:
+            self.editor.set_series_props(fig, s, sort_by_x=not on)
+
+    def series_menu(self, row: int) -> QMenu | None:
+        """The right-click menu of a row in the series list (None if the row has no series)."""
+        fig = self.figure
+        if fig is None or not 0 <= row < len(fig.series):
+            return None
+        s = fig.series[row]
+        menu = QMenu(self)
+        menu.setToolTipsVisible(True)
+        act = menu.addAction(KEEP_ORDER)
+        act.setCheckable(True)
+        act.setChecked(not s.sort_by_x)
+        act.setToolTip(KEEP_ORDER_TIP)
+        act.toggled.connect(lambda on, ser=s: self.editor.set_series_props(fig, ser, sort_by_x=not on))
+        menu.addSeparator()
+        menu.addAction("Rename", lambda: self.series_table.editItem(self.series_table.item(row, 1)))
+        menu.addAction("Delete series", lambda ser=s: self.editor.remove_series(fig, ser))
+        return menu
+
+    def _series_menu(self, pos) -> None:
+        menu = self.series_menu(self.series_table.rowAt(pos.y()))
+        if menu is not None:
+            menu.exec(self.series_table.viewport().mapToGlobal(pos))
+            menu.deleteLater()
 
     def _pick_color(self, series: Series) -> None:
         fig = self.figure
