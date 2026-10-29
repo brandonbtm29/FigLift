@@ -55,8 +55,8 @@ def test_round_trip_preserves_everything(tmp_path):
     assert again == proj
     assert again.figures[0].calibration.y_scale == LOG
     assert again.figures[0].series[1].marker == "diamond"
-    assert again.figures[0].data(again.figures[0].series[0]) == pytest.approx(
-        proj.figures[0].data(proj.figures[0].series[0]), rel=1e-12)
+    flat = [v for xy in again.figures[0].data(again.figures[0].series[0]) for v in xy]
+    assert flat == pytest.approx([v for xy in proj.figures[0].data(proj.figures[0].series[0]) for v in xy], rel=1e-12)
 
 
 def test_relative_pdf_found_after_moving_folder(tmp_path):
