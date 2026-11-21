@@ -1,4 +1,4 @@
-"""Settings: default folders, update checks, where settings live, app icon, log folder."""
+"""Settings: default folders, update checks, AI labels, where settings live, app icon, log folder."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import logging
 import os
 from pathlib import Path
 
-from PySide6.QtCore import QUrl
+from PySide6.QtCore import Qt, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -19,12 +19,14 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QVBoxLayout,
     QWidget,
 )
 
 from .. import crash_log, settings, shortcuts
+from ..ai import router as ai_router
 
 log = logging.getLogger(__name__)
 
@@ -102,6 +104,8 @@ class SettingsDialog(QDialog):
         ul.addWidget(self.check_updates)
         lay.addWidget(updates)
 
+        lay.addWidget(self._ai_group(current.ai))
+
         where = QGroupBox("Where settings are kept")
         wl = QVBoxLayout(where)
         self._settings_dir = settings.settings_dir()
@@ -135,6 +139,94 @@ class SettingsDialog(QDialog):
         buttons.rejected.connect(self.reject)
         lay.addWidget(buttons)
 
+    # ---------------------------------------------------------------- AI labels
+    AI_OFF = ("Off: FigLift still reads the numbers (axes and series), but you type each figure's axis titles, "
+              "units and series names yourself.")
+    AI_ON = ("A local AI model suggests axis titles, units and legend names for you to check. It runs only on "
+             "your own computers (the ones below, then this one), never in the cloud, and never supplies numbers.")
+
+    def _ai_group(self, ai: settings.AISettings) -> QGroupBox:
+        box = QGroupBox("AI labels (optional)")
+        al = QVBoxLayout(box)
+        self.ai_enabled = QCheckBox("Suggest axis titles, units and series names with a local AI model")
+        self.ai_enabled.setChecked(ai.enabled)
+        al.addWidget(self.ai_enabled)
+        self.ai_note = QLabel()
+        self.ai_note.setWordWrap(True)
+        al.addWidget(self.ai_note)
+        self.ai_details = QWidget()
+        form = QFormLayout(self.ai_details)
+        form.setContentsMargins(0, 0, 0, 0)
+        self.ai_model = QLineEdit(ai.model)
+        self.ai_model.setPlaceholderText("best available (gemma4:12b, qwen3-vl:8b, …)")
+        form.addRow("Model", self.ai_model)
+        self.ai_workers = QPlainTextEdit(ai_router.format_workers(ai.workers))
+        self.ai_workers.setPlaceholderText("One per line, tried in order, e.g.\n"
+                                           "NOVA = http://btm-nova.your-tailnet.ts.net:8766\n"
+                                           "MacBook = http://your-macbook.your-tailnet.ts.net:8766")
+        self.ai_workers.setFixedHeight(64)
+        self.ai_workers.setToolTip("Computers running `figlift-cli worker` (docs/WORKER.md). A busy one "
+                                   "(e.g. running QuantaBench) passes the figure to the next.")
+        form.addRow("Your other computers", self.ai_workers)
+        self.ai_local = QCheckBox("Then this computer's own Ollama")
+        self.ai_local.setChecked(ai.use_this_computer)
+        self.ai_url = QLineEdit(ai.ollama_url)
+        local_row = QWidget()
+        lr = QHBoxLayout(local_row)
+        lr.setContentsMargins(0, 0, 0, 0)
+        lr.addWidget(self.ai_local)
+        lr.addWidget(self.ai_url, 1)
+        form.addRow("", local_row)
+        check_row = QWidget()
+        cr = QHBoxLayout(check_row)
+        cr.setContentsMargins(0, 0, 0, 0)
+        self.ai_check_btn = QPushButton("Check computers")
+        self.ai_check_btn.clicked.connect(self.check_ai)
+        cr.addWidget(self.ai_check_btn)
+        token = "set (shared through the synced settings)" if ai.token else \
+            "not set yet: starting `figlift-cli worker` once makes one"
+        tok = QLabel(f"Worker token: {token}")
+        tok.setStyleSheet("color:#5f6368")
+        cr.addWidget(tok, 1)
+        form.addRow("", check_row)
+        self.ai_result = QLabel()
+        self.ai_result.setWordWrap(True)
+        self.ai_result.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        form.addRow("", self.ai_result)
+        al.addWidget(self.ai_details)
+        self.ai_enabled.toggled.connect(self._ai_toggled)
+        self._ai_toggled(ai.enabled)
+        return box
+
+    def _ai_toggled(self, on: bool) -> None:
+        self.ai_note.setText(self.AI_ON if on else self.AI_OFF)
+        self.ai_note.setStyleSheet("color:#5f6368" if on else "color:#8a5a00")
+        self.ai_details.setVisible(on)
+        self.adjustSize()
+
+    def _collect_ai(self, s: settings.Settings) -> None:
+        s.ai.enabled = self.ai_enabled.isChecked()
+        s.ai.model = self.ai_model.text().strip()
+        s.ai.workers = ai_router.parse_workers(self.ai_workers.toPlainText())
+        s.ai.use_this_computer = self.ai_local.isChecked()
+        s.ai.ollama_url = self.ai_url.text().strip() or settings.AISettings().ollama_url
+
+    def check_ai(self) -> None:
+        s = settings.Settings.from_dict(self._current.to_dict())
+        try:
+            self._collect_ai(s)
+        except ValueError as exc:
+            self.ai_result.setText(str(exc))
+            return
+        from PySide6.QtWidgets import QApplication
+
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            checks = ai_router.Router(s.ai).check_all()
+        finally:
+            QApplication.restoreOverrideCursor()
+        self.ai_result.setText("\n".join(c.summary() for c in checks) or "No computers set up.")
+
     def create_icon(self) -> None:
         try:
             made = shortcuts.create()
@@ -152,10 +244,15 @@ class SettingsDialog(QDialog):
         s.exports_dir = settings.portable(self.exports.text()) if self.exports.text() else ""
         s.examples_dir = settings.portable(self.examples.text()) if self.examples.text() else ""
         s.check_updates = self.check_updates.isChecked()
+        self._collect_ai(s)
         return s
 
     def accept(self) -> None:
-        new = self.collect()
+        try:
+            new = self.collect()
+        except ValueError as exc:  # a mistyped computer address
+            QMessageBox.warning(self, "Settings", f"Check the AI computers list:\n{exc}")
+            return
         wanted = self.settings_dir.text() if self.settings_dir.isEnabled() else str(self._settings_dir)
         try:
             changed = (Path(wanted).expanduser().resolve() != self._settings_dir.resolve()) if wanted else \

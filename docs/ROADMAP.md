@@ -12,7 +12,7 @@ vector figures. So image extraction is core, and vector extraction is the exact,
 | 1 · Manual MVP ✅ (v0.1.0) | PDF viewer, figure boxes, calibration (linear/log), points in series, overlay, Excel/CSV export, projects, Update button | Simulated user under 0.5 % of axis range |
 | 2 · Automatic extraction ✅ (v0.2.0) | Vector: read paths, group into series by colour/style, ticks from the text layer. Image: pick a colour, trace curves, detect markers | Vector within 0.1 % (24/24, exact); image within 1 %: crossings 8/8, standard set 14/24 (failures = hidden or coincident series) |
 | 2.5 · Cleanup ✅ (v0.3.0) | Known issues from 0.1/0.2; fixes from 8 random real papers; Examples menu; keep point order (loops); image fallback in Find series | Synthetic gates unchanged; real-paper captions 23/23 |
-| 3 · Labels and structure | Local AI labeler (Ollama), caption-parsing fallback, legend-to-series matching, (a)–(f) panels, insets, fit lines | Names and units right on 80 % of test figures |
+| 3 · Labels and structure (started, v0.4.0: optional AI labels + workers) | Local AI labeler (Ollama), caption-parsing fallback, legend-to-series matching, (a)–(f) panels, insets, fit lines | Names and units right on 80 % of test figures |
 | 4 · More chart types | Bars, error bars, histograms, offset spectra, OCR for image ticks, dashed vs solid, watermarks | Every chart type passes the benchmark |
 | 5 · Batch, Zotero, v1.0 | Batch queue, open PDFs from Zotero (was EndNote), dual y-axes, installers, docs | — |
 

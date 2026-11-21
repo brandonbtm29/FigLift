@@ -27,7 +27,11 @@ figlift-cli bench generate scratch\bench; figlift-cli bench score scratch\bench
   check (`FIGLIFT_NO_UPDATE_CHECK`), so tests never touch Brandon's settings or the network.
 
 ## Conventions
-- Python >= 3.11; PySide6 (not PyQt6). Core (`core/`, `pdf/`, `bench/`) has no Qt imports.
+- Python >= 3.11; PySide6 (not PyQt6). Core (`core/`, `pdf/`, `bench/`, `ai/`) has no Qt imports.
+- AI labels are optional and off by default (`settings.ai`); the app must work fully without them. Models only on
+  Brandon's own computers: `figlift-cli worker` (port 8766; QuantaBench's worker has 8765) on the Tailscale address
+  with the token in the synced settings (never print it). Tests stub `ai.busy.process_names` (NOVA often runs LAMMPS).
+  Setup and API: docs/WORKER.md.
 - Every stored position is in PDF page points, origin top-left; values are computed from calibration,
   never stored. Numbers come from geometry, never from AI (AI only names things, Phase 3).
 - Brandon wants an **Update** button and a launcher that hides the console in every app.

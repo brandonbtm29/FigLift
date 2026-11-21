@@ -6,8 +6,8 @@ metadata sheet that records exactly where every number came from.
 
 Everything runs on your computer: no server, no account, no upload.
 
-> Status: **v0.3.0, Phase 2 (automatic extraction) + cleanup**. Next: labels and multi-panel figures (see
-> [docs/ROADMAP.md](docs/ROADMAP.md)).
+> Status: **v0.4.0, Phase 3 started**: optional AI labels with workers on your own computers. Next: legend-to-series
+> matching and multi-panel figures (see [docs/ROADMAP.md](docs/ROADMAP.md)).
 
 ## What it does today
 
@@ -32,6 +32,11 @@ Everything runs on your computer: no server, no account, no upload.
 - **Examples:** *File > Examples* opens ready-made projects from your examples folder.
 - **Projects:** save your work as a `.figlift` file and pick it up later; a moved PDF is found again by its
   fingerprint.
+- **AI labels (optional, off by default):** *Auto tab > Names and units* asks a local vision model (Ollama) for
+  the figure's axis titles, units and legend names; you check them and press Apply. It runs only on your own
+  computers: this one, or others running `figlift-cli worker` over Tailscale, skipping any that are busy
+  (e.g. running QuantaBench). Without it you type those names yourself; the numbers work the same either way.
+  Setup: [docs/WORKER.md](docs/WORKER.md).
 - **Update** button: checks GitHub for a newer version and updates in place.
 
 ## Install and run

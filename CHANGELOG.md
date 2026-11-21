@@ -8,6 +8,32 @@ Versions follow [semantic versioning](https://semver.org): **MAJOR.MINOR.PATCH**
 
 Each release is tagged `vX.Y.Z` on GitHub; the app's **Update** button only sees those tags.
 
+## 0.4.0 - 2026-11-21
+
+Phase 3 begins: optional AI labels, with the work shared between your computers.
+
+### Added
+- **AI labels (optional, off by default).** *Auto tab > Names and units > Suggest names and units* asks a local
+  vision model to read the figure and suggest its axis titles, units and legend names. You see the suggestion
+  first; *Apply* fills the figure's axis titles and units in one step (Ctrl+Z undoes it), and the legend names
+  are listed for naming your series. Numbers never come from the model.
+- **Off means more typing, nothing less.** With AI labels off, the Auto tab and Settings say so: FigLift still
+  reads the numbers, and you type the axis titles, units and series names yourself.
+- **Workers on your other computers.** `figlift-cli worker` lets a computer label figures for the others over
+  Tailscale. FigLift tries the computers in *Settings > AI labels* in order, then this computer, and skips any
+  that are busy (QuantaBench's `lmp`, `crest`, `xtb` or `psi4` running, or another figure in progress), asleep
+  or without a vision model, and says which one answered. *Check computers* and `figlift-cli ai status` show
+  who is free. Setup, firewall and start-at-login steps: docs/WORKER.md.
+- `figlift-cli ai label PROJECT.figlift -f N` labels one figure from the command line.
+- Models: the best one installed is used unless you name one; `gemma4:12b` first (18 of 23 real panels fully
+  right in the 2026-11-21 test, about 4 s each), then `qwen3-vl:8b` and `qwen3-vl:4b`. Models that Ollama can't
+  hold to a JSON format (Gemma 4) are asked for the JSON in the prompt instead.
+
+### Fixed
+- Saving settings keeps any setting this version doesn't know. The settings folder can sync between computers
+  running different versions, and an older FigLift used to delete a newer one's settings when it saved. (0.3.1
+  and older still do: update every computer that shares the settings folder.)
+
 ## 0.3.1 - 2026-11-21
 
 A small fix release.

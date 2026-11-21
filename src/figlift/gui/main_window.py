@@ -478,6 +478,7 @@ class MainWindow(QMainWindow):
         self.panel.recalibrateRequested.connect(self.recalibrate)
         auto = self.panel.auto
         auto.document_path = lambda: str(self.doc.path) if self.doc is not None else None
+        auto.labels.set_ai(self.settings.ai)
         auto.previewChanged.connect(self.view.set_preview)
         auto.traceModeRequested.connect(self._trace_requested)
         auto.message.connect(lambda m: self.statusBar().showMessage(m, 5000))
@@ -1186,6 +1187,7 @@ class MainWindow(QMainWindow):
         dlg = SettingsDialog(self.settings, self)
         if dlg.exec() and dlg.result_settings is not None:
             self.settings = dlg.result_settings
+            self.panel.auto.labels.set_ai(self.settings.ai)
             self.welcome.refresh()
 
     def show_help(self):

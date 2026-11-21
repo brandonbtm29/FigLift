@@ -63,6 +63,17 @@ class PdfDocument:
         return RenderedImage(bytes(pix.samples), pix.width, pix.height, pix.stride, scale,
                              (pix.x / scale, pix.y / scale))
 
+    def render_png(self, page: int, clip: tuple[float, float, float, float], long_edge: int = 1100,
+                   pad: float = 4.0, max_scale: float = 6.0) -> bytes:
+        """PNG of the `clip` rectangle (plus `pad` points around it), its long edge about `long_edge`
+        pixels: what the AI labeler is shown (``figlift.ai``)."""
+        pg = self._doc[page]
+        x0, y0, x1, y1 = clip
+        rect = pymupdf.Rect(x0 - pad, y0 - pad, x1 + pad, y1 + pad) & pg.rect
+        side = max(rect.width, rect.height, 1.0)
+        scale = max(0.5, min(max_scale, long_edge / side))
+        return pg.get_pixmap(matrix=pymupdf.Matrix(scale, scale), clip=rect, alpha=False).tobytes("png")
+
     # ------------------------------------------------------------------ text
     # PyMuPDF's text extraction works in the *unrotated* page space, while page.rect, rendering and
     # FigLift's model use the page as displayed. On a rotated page (/Rotate 90, common for landscape

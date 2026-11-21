@@ -50,6 +50,7 @@ from PySide6.QtWidgets import (
 from ..core.calibration import LOG, Calibration
 from ..core.model import MANUAL, Figure
 from .editor import Editor, commit_open_editor, format_value
+from .labels_box import LabelsBox
 from .page_view import Preview
 from .workers import ExtractionRunner, Job, load_extractor
 
@@ -177,6 +178,13 @@ class AutoPanel(QWidget):
         prow.addStretch(1)
         pl.addLayout(prow)
         lay.addWidget(self.proposal_box)
+
+        # ---------------- names and units (optional AI labels)
+        lay.addWidget(self._heading("Names and units"))
+        self.labels = LabelsBox(editor, self)
+        self.labels.document_path = lambda: self.document_path()
+        self.labels.message.connect(self.message)
+        lay.addWidget(self.labels)
 
         # ---------------- series
         lay.addWidget(self._heading("Series"))
@@ -516,6 +524,7 @@ class AutoPanel(QWidget):
         return "\n".join(p for p in parts if p.strip(". "))
 
     def _refresh_buttons(self) -> None:
+        self.labels.refresh()
         st = self.state()
         found = st.found if st else []
         drawing_only = all(getattr(f.candidate, "method", "") == VECTOR for f in found)
@@ -949,6 +958,7 @@ class AutoPanel(QWidget):
     def shutdown(self) -> None:
         self._invalidate()
         self.runner.stop()
+        self.labels.shutdown()
 
 
 def _check_candidate(c) -> None:
