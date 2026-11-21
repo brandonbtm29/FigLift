@@ -10,8 +10,9 @@ Start with `docs/ARCHITECTURE.md` (how) and `docs/ROADMAP.md` (what's next).
 - **Settings** live in `~/SyncThing/FigLift/Settings/settings.json`. A gitignored
   `settings_location.json` in the repo root points there (Settings dialog > Settings folder).
 - **Projects, exports, examples, benchmark data** go to `~/SyncThing/FigLift/Projects`, `Exports`, `Examples`, `Benchmark`.
-  `Examples/` holds 8 draft projects from random EndNote papers (seed 20261029, see its README); `Benchmark/library_set.json`
-  is the real-paper answer key (23 boxed panels) for Phase 3. They reference PDFs in `~/OneDrive/Documents/EndNote` (read-only).
+  `Examples/` holds 8 draft projects from random papers in Brandon's library (seed 20261029, see its README); `Benchmark/library_set.json`
+  is the real-paper answer key (23 boxed panels) for Phase 3. They reference PDFs in Brandon's Zotero storage,
+  `~/Zotero/storage/<key>/` (read-only; moved from `~/OneDrive/Documents/EndNote` on 2026-11-21, when he switched to Zotero).
   Never commit PDFs, `.figlift` projects, exports or settings. No publisher PDFs in tests.
 
 ## Run / test

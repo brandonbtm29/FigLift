@@ -4,12 +4,12 @@ FigLift lifts data out of figures in research PDFs. You open a paper, draw a box
 calibrate its axes, digitize the series, and export an Excel workbook with real column names, a native
 Excel chart and a metadata sheet. Everything runs on your computer: no server, no account, no upload.
 
-Roadmap and reasoning: https://claude.ai/artifact/64r7HBXiKrnuquU7FpTxfC
+Roadmap and reasoning: `~/SyncThing/agent-wiki/projects/figlift/roadmap.md` (Brandon's agent wiki; replaces the claude.ai Doc).
 
 ## Principles
 
-- **Local only.** Nothing leaves the computer. The optional AI labeler (Phase 3) talks only to a model
-  server on the same machine (Ollama).
+- **Local only.** Nothing leaves Brandon's own computers. The optional AI labeler (Phase 3) talks only to
+  model servers on them (Ollama): this machine, or another of his computers over Tailscale (decided 2026-11-21).
 - **Numbers come from geometry, never from AI.** Values come from clicked positions (Phase 1), PDF
   vector paths or pixel tracing (Phase 2). AI only proposes names, units and labels.
 - **One coordinate space.** Every stored position is in **PDF page coordinates**: points (1/72 in),

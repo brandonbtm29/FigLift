@@ -1,6 +1,7 @@
 # Roadmap
 
-Full roadmap with reasoning, chart-type table and risks: https://claude.ai/artifact/64r7HBXiKrnuquU7FpTxfC
+Full roadmap with reasoning, chart-type table and risks: the agent wiki's copy, `~/SyncThing/agent-wiki/projects/figlift/roadmap.md`
+(the working version since 2026-11-21; it replaces the claude.ai Doc). Phase 3 model plan: `~/SyncThing/agent-wiki/projects/figlift/phase3-labeler.md`.
 
 A sample of 75 papers from Brandon's EndNote library (Oct 2026): 65 % have only image figures, 28 % mostly
 vector figures. So image extraction is core, and vector extraction is the exact, cheaper bonus.
@@ -13,7 +14,7 @@ vector figures. So image extraction is core, and vector extraction is the exact,
 | 2.5 · Cleanup ✅ (v0.3.0) | Known issues from 0.1/0.2; fixes from 8 random real papers; Examples menu; keep point order (loops); image fallback in Find series | Synthetic gates unchanged; real-paper captions 23/23 |
 | 3 · Labels and structure | Local AI labeler (Ollama), caption-parsing fallback, legend-to-series matching, (a)–(f) panels, insets, fit lines | Names and units right on 80 % of test figures |
 | 4 · More chart types | Bars, error bars, histograms, offset spectra, OCR for image ticks, dashed vs solid, watermarks | Every chart type passes the benchmark |
-| 5 · Batch, EndNote, v1.0 | Batch queue, open PDFs from EndNote, dual y-axes, installers, docs | — |
+| 5 · Batch, Zotero, v1.0 | Batch queue, open PDFs from Zotero (was EndNote), dual y-axes, installers, docs | — |
 
 ## Notes from Phase 2 (for Phase 3/4)
 - Crossing lines: Brandon's idea (secant fill between the nearest clear points) is in `extract/crossings.py`; filled points are flagged (`Point.filled`).

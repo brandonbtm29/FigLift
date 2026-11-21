@@ -8,6 +8,23 @@ Versions follow [semantic versioning](https://semver.org): **MAJOR.MINOR.PATCH**
 
 Each release is tagged `vX.Y.Z` on GitHub; the app's **Update** button only sees those tags.
 
+## 0.3.1 - 2026-11-21
+
+A small fix release.
+
+### Fixed
+- **First start on a Mac:** `FigLift.command` now looks for Python 3.11 or newer (3.12 first, including Homebrew
+  and python.org installs) instead of taking `python3`, which on macOS is Apple's 3.9 and made the first-run setup
+  fail. An environment made earlier with too old a Python is rebuilt.
+- `FigLift.command` is now marked as executable, so double-clicking it on a Mac runs it instead of showing a
+  permissions error. (`FigLift.app` in Applications was never affected.)
+
+### Changed
+- The example projects and the real-paper test set now point at your Zotero copies of the papers
+  (`~/Zotero/storage/...`) instead of the old OneDrive/EndNote folder (those files live in SyncThing, so you get
+  this without updating). The docs say so, Phase 5 of the roadmap opens PDFs from Zotero, and the roadmap and
+  architecture notes link to the agent wiki's copy of the roadmap.
+
 ## 0.3.0 - 2026-10-29
 
 A cleanup release: the known issues from 0.1 and 0.2, plus problems found by running FigLift on eight papers
