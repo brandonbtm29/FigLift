@@ -81,6 +81,8 @@ the work while it is free, and the MacBook takes over while QuantaBench uses NOV
 
    `-ExecutionTimeLimit 0` matters: the default (3 days) would end the worker. `Stop-ScheduledTask "FigLift
    worker"` / `Start-ScheduledTask "FigLift worker"`; remove it with `Unregister-ScheduledTask "FigLift worker"`.
+   Windows doesn't restart the task when the worker stops with an error: if the other computers say NOVA is
+   "not reachable", read `worker.log`, then `Start-ScheduledTask "FigLift worker"`.
 
 ## Setup on the MacBook
 

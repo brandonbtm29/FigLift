@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import base64
+import errno
 import json
 import socket
 import threading
+import time
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -236,6 +238,38 @@ def test_worker_refuses_every_network_address():
         worker.resolve_bind("::")
     with pytest.raises(ValueError):
         worker.resolve_bind("my-laptop")
+
+
+def test_worker_waits_while_its_address_is_not_ready(monkeypatch):
+    # NOVA 2026-11-25: at login Tailscale knew the address before Windows had put it on the adapter
+    calls, said = [], []
+    def fake_make_server(host, port, state):
+        calls.append(host)
+        if len(calls) < 3:
+            err = OSError(errno.EADDRNOTAVAIL, "The requested address is not valid in its context")
+            raise err
+        return "server"
+    monkeypatch.setattr(worker, "make_server", fake_make_server)
+    deadline = time.monotonic() + 30
+    assert worker.listen("100.64.0.1", 8766, None, deadline, said.append, pause=0) == "server"
+    assert len(calls) == 3 and len(said) == 1 and "isn't on a network adapter yet" in said[0]
+
+
+def test_worker_gives_up_on_other_errors_and_after_the_wait(monkeypatch):
+    def in_use(host, port, state):
+        raise OSError(errno.EADDRINUSE, "Address already in use")
+    monkeypatch.setattr(worker, "make_server", in_use)
+    with pytest.raises(OSError) as e:
+        worker.listen("100.64.0.1", 8766, None, time.monotonic() + 30, pause=0)
+    assert e.value.errno == errno.EADDRINUSE
+    def not_ready(host, port, state):
+        raise OSError(errno.EADDRNOTAVAIL, "not valid")
+    monkeypatch.setattr(worker, "make_server", not_ready)
+    with pytest.raises(OSError):
+        worker.listen("100.64.0.1", 8766, None, time.monotonic() - 1, pause=0)
+    win = OSError(errno.EINVAL, "x")
+    win.winerror = 10049
+    assert worker._address_not_ready(win)
 
 
 def test_token_is_made_once_and_never_saved_away():

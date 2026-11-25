@@ -8,6 +8,16 @@ Versions follow [semantic versioning](https://semver.org): **MAJOR.MINOR.PATCH**
 
 Each release is tagged `vX.Y.Z` on GitHub; the app's **Update** button only sees those tags.
 
+## 0.4.1 - 2026-11-25
+
+A fix for the worker.
+
+### Fixed
+- **The worker could stay off after a restart (Windows).** At login, Tailscale can report the computer's
+  address a few seconds before Windows has given it to the Tailscale adapter. The worker then stopped with
+  "The requested address is not valid in its context" and stayed off until the next login, so the other
+  computers found it "not reachable". It now keeps trying for up to 2 minutes (`--tailscale-wait`).
+
 ## 0.4.0 - 2026-11-21
 
 Phase 3 begins: optional AI labels, with the work shared between your computers.

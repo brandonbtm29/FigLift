@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import hmac
 import ipaddress
 import json
@@ -272,6 +273,32 @@ def make_server(host: str, port: int, state: WorkerState) -> ThreadingHTTPServer
     return _Server((host, port), handler)
 
 
+def _address_not_ready(exc: OSError) -> bool:
+    """The address isn't on a network adapter (yet): EADDRNOTAVAIL, or WinError 10049 on Windows."""
+    return exc.errno == errno.EADDRNOTAVAIL or getattr(exc, "winerror", None) == 10049
+
+
+def listen(host: str, port: int, state: WorkerState, deadline: float,
+           say: Callable[[str], None] = _noop, pause: float = 2.0) -> ThreadingHTTPServer:
+    """:func:`make_server`, waiting until ``deadline`` (``time.monotonic()``) while the address isn't ready.
+
+    At login Tailscale can report this computer's address a few seconds before Windows has given it to the
+    Tailscale adapter; binding then fails with WinError 10049 (2026-11-25 on NOVA: the worker quit for good).
+    Any other error (the port in use, say) is raised at once.
+    """
+    told = False
+    while True:
+        try:
+            return make_server(host, port, state)
+        except OSError as exc:
+            if not _address_not_ready(exc) or time.monotonic() >= deadline:
+                raise
+            if not told:
+                say(f"{host} isn't on a network adapter yet ({exc}); waiting for it")
+                told = True
+            time.sleep(pause)
+
+
 def _setup_logging() -> Path | None:
     try:
         from ..crash_log import user_log_dir
@@ -296,7 +323,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--port", type=int, default=s.ai.worker_port or DEFAULT_PORT)
     p.add_argument("--ollama", default=s.ai.ollama_url, help="this computer's Ollama (default from settings)")
     p.add_argument("--tailscale-wait", type=float, default=120.0,
-                   help="seconds to wait for Tailscale at login (default 120)")
+                   help="seconds to wait at login for Tailscale and its network adapter (default 120)")
     p.add_argument("--allow-any-address", action="store_true", help="allow 0.0.0.0 / :: (not recommended)")
     args = p.parse_args(argv)
 
@@ -306,11 +333,12 @@ def main(argv: list[str] | None = None) -> int:
             print(msg, flush=True)
 
     logfile = _setup_logging()
+    deadline = time.monotonic() + max(0.0, args.tailscale_wait)  # one wait for Tailscale and its adapter
     try:
         token = ensure_token(say)
         host = resolve_bind(args.bind, args.allow_any_address, args.tailscale_wait, say)
         state = WorkerState(Ollama(args.ollama), token, s.ai.busy_processes or busy_mod.DEFAULT_BUSY_PROCESSES)
-        server = make_server(host, args.port, state)
+        server = listen(host, args.port, state, deadline, say)
     except (RuntimeError, ValueError, OSError) as exc:
         say(f"FigLift worker didn't start: {exc}")
         return 2
