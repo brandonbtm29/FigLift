@@ -1,3 +1,3 @@
 """FigLift: lift data out of figures in research PDFs."""
 
-__version__ = "0.4.1"
+__version__ = "0.4.2"

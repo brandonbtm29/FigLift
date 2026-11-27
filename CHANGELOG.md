@@ -8,6 +8,24 @@ Versions follow [semantic versioning](https://semver.org): **MAJOR.MINOR.PATCH**
 
 Each release is tagged `vX.Y.Z` on GitHub; the app's **Update** button only sees those tags.
 
+## 0.4.2 - 2026-11-27
+
+Better AI label suggestions, measured on two sets of 23 figures from real papers.
+
+### Changed
+- **Units come out in one notation.** After the model answers, FigLift writes exponents as superscripts
+  (`g/cm^3`, `cm-1` → `g/cm³`, `cm⁻¹`), turns the bullet some PDFs use as a degree sign into `°` (`◦C` → `°C`),
+  and writes a dot between units as `·` (`mg.g-1` → `mg·g⁻¹`; `a.u.` stays as it is).
+- **An axis labelled only with a unit** (`ppm`, `%`, `a.u.`) gets it in the unit field, not the title.
+- **Clearer rules for the model:** exponents as superscripts; a legend entry has a marker, line or colour
+  sample next to its name, so names written beside curves or spectra aren't taken for a legend.
+- Result with `gemma4:12b`: names and units fully right on 20 and 21 of 23 test figures (0.4.1: 18 and 18 on
+  the MacBook), above Phase 3's 80 % target. The test figures and scripts stay in the private Benchmark folder.
+
+### Known
+- `qwen3-vl` keeps thinking although FigLift turns thinking off, uses up the 512-token answer and returns
+  nothing, so it doesn't work as the fallback model yet. `gemma4:12b` stays the first choice.
+
 ## 0.4.1 - 2026-11-25
 
 A fix for the worker.

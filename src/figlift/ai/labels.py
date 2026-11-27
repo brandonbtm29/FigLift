@@ -45,12 +45,15 @@ SYSTEM = ("You read chart panels from research papers and report the words print
 
 RULES = (
     "Rules:\n"
-    "- Write text as printed, in plain Unicode (no LaTeX, no Markdown), e.g. qe, μg g⁻¹, Å.\n"
+    "- Write text as printed, in plain Unicode (no LaTeX, no Markdown), e.g. qe, μg g⁻¹, g/cm³, Å: exponents as "
+    "superscripts (⁻¹ ² ³), not ^ or -1.\n"
     "- Put each axis unit only in its unit field, without brackets, and leave it out of the title. Use an empty "
-    "string when an axis has no unit.\n"
-    "- legend_entries: only the names inside a legend, in order. Labels written next to points or curves, bar "
-    "categories, panel letters and notes such as 'CV = 1.8%' are not legend entries. Use [] when there is no "
-    "legend.\n"
+    "string when an axis has no unit. If an axis label is only a unit (such as ppm or %), put it in the unit "
+    "field and leave the title empty.\n"
+    "- legend_entries: only the names inside a legend, in order. A legend entry has a small marker, line or colour "
+    "sample next to its name. Names written next to a curve, spectrum or point without such a sample, bar "
+    "categories, panel letters or panel names, and notes such as 'CV = 1.8%' are not legend entries. Use [] when "
+    "there is no legend.\n"
 )
 
 PROMPT_JSON = ("Answer with only a JSON object with these keys: chart_type (one of scatter, line, line+markers, "
@@ -145,23 +148,42 @@ def _text(value, limit: int = 300) -> str:
     return s[:limit]
 
 
+_SUPERSCRIPT = str.maketrans("0123456789-−–", "⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁻⁻")
+_UNIT_LETTER = "A-Za-zµμΩÅ°"
+UNIT_ONLY_LABELS = {"%", "ppm", "a.u.", "a.u", "a. u.", "arb. units", "arb. u."}  # an axis label that is only a unit
+
+
 def _unit(value) -> str:
+    """A unit in one notation: no brackets around it, exponents as superscripts (g/cm^3, cm-1, m–2 → g/cm³, cm⁻¹,
+    m⁻²), ° for the look-alikes some PDFs use (◦, º), and · for a dot between units (mg.g⁻¹ → mg·g⁻¹, not a.u.)."""
     s = _text(value, 100)
     while len(s) >= 2 and s[0] in "([{" and s[-1] in ")]}":
         s = s[1:-1].strip()
-    return s
+    s = s.replace("◦", "°").replace("º", "°")
+    s = re.sub(r"\^\{?\(?([-−–]?\d+)\)?\}?", lambda m: m.group(1).translate(_SUPERSCRIPT), s)
+    s = re.sub(rf"(?<=[{_UNIT_LETTER}])([-−–]\d+)(?=$|[\s·/)\]])", lambda m: m.group(1).translate(_SUPERSCRIPT), s)
+    return re.sub(rf"(?<=[{_UNIT_LETTER}])\.(?=[{_UNIT_LETTER}]+[⁻⁰¹²³⁴⁵⁶⁷⁸⁹])", "·", s)
+
+
+def _axis(title, unit) -> tuple[str, str]:
+    """Title and unit of one axis; a title that is only a unit (ppm, %) moves to the unit field."""
+    t, u = _text(title), _unit(unit)
+    if not u and _unit(t) in UNIT_ONLY_LABELS:
+        t, u = "", _unit(t)
+    return t, u
 
 
 def clean(answer) -> dict:
-    """The six label fields from a model's JSON answer, with types fixed and LaTeX dollars and unit brackets
-    removed. Anything else in the answer is dropped."""
+    """The six label fields from a model's JSON answer, with types fixed, LaTeX dollars removed and units in one
+    notation (:func:`_unit`). Anything else in the answer is dropped."""
     a = answer if isinstance(answer, dict) else {}
     chart = a.get("chart_type")
     legend = a.get("legend_entries")
     entries = [_text(x, 120) for x in legend if isinstance(x, str) and x.strip()] if isinstance(legend, list) else []
+    x_title, x_unit = _axis(a.get("x_title"), a.get("x_unit"))
+    y_title, y_unit = _axis(a.get("y_title"), a.get("y_unit"))
     return {"chart_type": chart if chart in CHART_TYPES else "other",
-            "x_title": _text(a.get("x_title")), "x_unit": _unit(a.get("x_unit")),
-            "y_title": _text(a.get("y_title")), "y_unit": _unit(a.get("y_unit")),
+            "x_title": x_title, "x_unit": x_unit, "y_title": y_title, "y_unit": y_unit,
             "legend_entries": entries[:MAX_LEGEND]}
 
 

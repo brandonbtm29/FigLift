@@ -126,6 +126,18 @@ def closed_port() -> int:
 
 
 # ---------------------------------------------------------------------- labels
+def test_units_come_out_in_one_notation():
+    # what gemma4:12b wrote in the 2026-11-25 label tests, and what FigLift shows instead
+    for got, want in [("g/cm^3", "g/cm³"), ("mg.g-1", "mg·g⁻¹"), ("N.mm-2", "N·mm⁻²"), ("◦C", "°C"),
+                      ("cm$^{-1}$", "cm⁻¹"), ("kWh m–3 per order", "kWh m⁻³ per order"), ("s^(-1)", "s⁻¹"),
+                      ("a.u.", "a.u."), ("a.u", "a.u"), ("μg g⁻¹", "μg g⁻¹"), ("wt%", "wt%"), ("(nm)", "nm")]:
+        assert labels._unit(got) == want, got
+    c = labels.clean({"x_title": "ppm", "x_unit": "", "y_title": "(%)", "y_unit": "", "chart_type": "line"})
+    assert (c["x_title"], c["x_unit"], c["y_title"], c["y_unit"]) == ("", "ppm", "", "%")
+    c = labels.clean({"x_title": "Time", "x_unit": "", "y_title": "Q", "y_unit": "%"})
+    assert (c["x_title"], c["x_unit"], c["y_title"], c["y_unit"]) == ("Time", "", "Q", "%")
+
+
 def test_clean_fixes_types_units_and_latex():
     c = labels.clean({"chart_type": "pie", "x_title": "$\\bar{v}$  time", "x_unit": "[min]", "y_title": 5,
                       "y_unit": "(g/mol)", "legend_entries": ["a", 3, " ", "b"], "extra": "dropped"})
