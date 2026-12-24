@@ -7,6 +7,7 @@ updates every value at once.
 
 from __future__ import annotations
 
+import math
 import uuid
 from dataclasses import dataclass, field
 
@@ -16,6 +17,9 @@ from .calibration import Calibration
 SERIES_COLORS = ["#0072B2", "#D55E00", "#009E73", "#CC79A7", "#E69F00", "#56B4E9", "#F0E442", "#000000"]
 MARKERS = ["circle", "square", "triangle", "diamond", "x", "plus"]
 
+# (x_minus, x_plus, y_minus, y_plus): one point's error-bar values in data units, None = no bar there
+ErrorRow = tuple[float | None, float | None, float | None, float | None]
+
 MANUAL = "manual"  # extraction methods; Phase 2 adds "vector" and "raster"
 
 
@@ -23,19 +27,58 @@ def new_id() -> str:
     return uuid.uuid4().hex[:12]
 
 
+def _ends(v) -> list[tuple[float, float]]:
+    """Bar ends from a project file or an extractor: up to two (x, y) page positions."""
+    return [(float(e[0]), float(e[1])) for e in (v or [])][:2]
+
+
+@dataclass
+class ErrorBars:
+    """The error bars drawn at one point, as the page positions of their ends (points, like every
+    stored position). The error values are computed from these and the calibration, like the point's
+    own values, so asymmetric bars and log axes come out right and re-calibrating updates them.
+
+    ``y`` holds the ends of the bar along the y axis (the vertical bar of an upright figure), ``x`` those
+    of the bar along the x axis: no end, one (a bar drawn on one side only) or two. Which end is the
+    "+" side follows from the calibration (:meth:`Figure.error_rows`), so an inverted axis needs no care.
+    """
+
+    y: list[tuple[float, float]] = field(default_factory=list)
+    x: list[tuple[float, float]] = field(default_factory=list)
+
+    def __bool__(self) -> bool:
+        return bool(self.x or self.y)
+
+    def to_dict(self) -> dict:
+        return {k: [[round(a, 4), round(b, 4)] for a, b in ends]
+                for k, ends in (("xerr", self.x), ("yerr", self.y)) if ends}
+
+    @classmethod
+    def from_dict(cls, d: dict) -> ErrorBars:
+        return cls(y=_ends(d.get("yerr")), x=_ends(d.get("xerr")))
+
+
 @dataclass
 class Point:
     x: float  # page coordinates, points
     y: float
     filled: bool = False  # True = not seen in the figure: bridged across a crossing or gap (Phase 2)
+    err: ErrorBars | None = None  # the point's error bars as drawn in the figure, if it has any
 
     def to_list(self) -> list:
-        xy = [round(self.x, 4), round(self.y, 4)]
-        return [*xy, "filled"] if self.filled else xy
+        """``[x, y]``, then ``"filled"`` and/or ``{"yerr": [[x, y], ...], "xerr": [...]}`` when they apply."""
+        out: list = [round(self.x, 4), round(self.y, 4)]
+        if self.filled:
+            out.append("filled")
+        if self.err:
+            out.append(self.err.to_dict())
+        return out
 
     @classmethod
     def from_list(cls, v) -> Point:
-        return cls(float(v[0]), float(v[1]), len(v) > 2 and v[2] == "filled")
+        extra = list(v[2:])
+        err = next((ErrorBars.from_dict(e) for e in extra if isinstance(e, dict)), None)
+        return cls(float(v[0]), float(v[1]), "filled" in [e for e in extra if isinstance(e, str)], err or None)
 
 
 @dataclass
@@ -54,6 +97,10 @@ class Series:
     def sorted_points(self) -> list[Point]:
         """Points in page order along x (left to right), the natural order for a curve."""
         return sorted(self.points, key=lambda p: p.x)
+
+    def has_errors(self, axis: str | None = None) -> bool:
+        """True if any point carries an error bar (along `axis`, "x" or "y", when given)."""
+        return any(p.err and (axis is None or getattr(p.err, axis)) for p in self.points)
 
     def to_dict(self) -> dict:
         d = {"id": self.id, "name": self.name, "color": self.color, "marker": self.marker,
@@ -143,10 +190,39 @@ class Figure:
     def data_rows(self, series: Series) -> list[tuple[float, float, bool]]:
         """(x, y, filled) for `series`, sorted by x unless ``series.sort_by_x`` is False (then in stored
         order: click or trace order); `filled` marks points bridged across a crossing."""
+        return [(x, y, p.filled) for x, y, p in self._rows(series)]
+
+    def _rows(self, series: Series) -> list[tuple[float, float, Point]]:
+        """(x, y, point) in the order every listing and export uses."""
         if self.calibration.problem():
             return []
-        out = [(*self.calibration.to_data(p.x, p.y), p.filled) for p in series.points]
+        out = [(*self.calibration.to_data(p.x, p.y), p) for p in series.points]
         return sorted(out, key=lambda r: r[0]) if series.sort_by_x else out
+
+    def error_rows(self, series: Series) -> list[ErrorRow]:
+        """The error-bar values of `series`, one row per row of :meth:`data_rows` and in the same order:
+        ``(x_minus, x_plus, y_minus, y_plus)`` in data units, each a length (0 or more) or None where
+        the figure shows no bar on that side.
+
+        A value is the distance from the point to the bar's end along that axis, both taken through the
+        calibration: on a log axis a bar that looks lopsided on the page gives the plain ± it stands for.
+        """
+        out: list[ErrorRow] = []
+        for x, y, p in self._rows(series):
+            row: list[float | None] = [None, None, None, None]
+            if p.err:
+                for k, (centre, ends) in enumerate(((x, p.err.x), (y, p.err.y))):
+                    for end in ends:
+                        try:
+                            d = self.calibration.to_data(*end)[k] - centre
+                        except (ValueError, OverflowError):
+                            continue
+                        if not math.isfinite(d):
+                            continue
+                        side = 2 * k + (1 if d >= 0 else 0)
+                        row[side] = max(row[side] or 0.0, abs(d))
+            out.append(tuple(row))
+        return out
 
     def to_dict(self) -> dict:
         return {"id": self.id, "page": self.page, "rect": self.rect.to_list(), "label": self.label,

@@ -46,7 +46,7 @@ def test_round_trip_preserves_everything(tmp_path):
     out = save(proj, tmp_path / "proj")
     assert out == (tmp_path / "proj.figlift").resolve()
     data = json.loads(out.read_text(encoding="utf-8"))
-    assert data["app"] == "FigLift" and data["format"] == project_io.FORMAT
+    assert data["app"] == "FigLift" and data["format"] == 1   # no error bars: the original format
     assert data["pdf"]["relative"] == "paper.pdf"
     assert data["pdf"]["sha256"] == proj.pdf_sha256 != ""
     assert not list(tmp_path.glob("*.tmp"))

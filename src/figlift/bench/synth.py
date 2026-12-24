@@ -186,8 +186,11 @@ def _formatter(fmt: str, lim: tuple[float, float]):
     return None  # matplotlib default
 
 
-def _draw(spec: dict):
-    """Build the matplotlib Figure for a case (Agg canvas, 72 dpi so display units are points)."""
+def _draw(spec: dict, plot_series=None):
+    """Build the matplotlib Figure for a case (Agg canvas, 72 dpi so display units are points).
+
+    `plot_series(ax, series)` draws one series in place of the built-in scatter/line drawing (used by
+    the error-bar cases in ``bench/errorbars.py``)."""
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure
 
@@ -198,6 +201,9 @@ def _draw(spec: dict):
     ax = fig.add_axes((m["left"] / w_in, m["bottom"] / h_in,
                        1 - (m["left"] + m["right"]) / w_in, 1 - (m["bottom"] + m["top"]) / h_in))
     for s in spec["series"]:
+        if plot_series is not None:
+            plot_series(ax, s)
+            continue
         filled = s["marker_filled"] or s["marker"] in UNFILLED
         if spec["kind"] == "scatter" and spec["use_scatter_call"]:
             colors = ({"c": s["color"]} if s["marker"] in UNFILLED else

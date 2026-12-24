@@ -22,6 +22,7 @@ pytest                           # GUI tests run headless (QT_QPA_PLATFORM=offsc
 ruff check .
 figlift                          # the app (or FigLift.bat / the Desktop shortcut)
 figlift-cli bench generate scratch\bench; figlift-cli bench score scratch\bench
+figlift-cli bench errorbars generate scratch\err; figlift-cli bench errorbars score scratch\err   # error-bar cases
 ```
 - `tests/conftest.py` points settings at a temp folder (`FIGLIFT_SETTINGS_DIR`) and disables the update
   check (`FIGLIFT_NO_UPDATE_CHECK`), so tests never touch Brandon's settings or the network.

@@ -70,6 +70,8 @@ PDFs, projects and exports are never committed to this repo.
 `figlift-cli bench generate OUT` writes synthetic figures with known values (each as a vector PDF and an
 image-only PDF); `figlift-cli bench score OUT` scores a simulated user clicking with 0.1 pt of noise
 against the Phase 1 target (error under 0.5 % of the axis range). CI runs it on every push.
+`figlift-cli bench errorbars generate OUT` and `figlift-cli bench errorbars score OUT` do the same for figures with
+error bars.
 
 ## License
 

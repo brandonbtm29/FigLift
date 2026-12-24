@@ -25,9 +25,9 @@ Roadmap and reasoning: `~/SyncThing/agent-wiki/projects/figlift/roadmap.md` (Bra
 | Module | Role |
 |---|---|
 | `core/calibration.py` | `Calibration` (X1, X2, Y1, Y2 `AxisPoint`s + linear/log per axis): `to_data`, `to_page`, `problem()`, `resolution()`. Affine, so rotated scans work. |
-| `core/model.py` | `Project` → `Figure` (page, `Rect`, label, caption, axis titles/units, calibration) → `Series` (name, colour, marker, `Point`s in page coords). `Figure.data(series)` gives values. |
-| `core/project_io.py` | `.figlift` JSON save/load (format-versioned; PDF path absolute + relative to the project file; sha256 to find a moved PDF). |
-| `core/export_xlsx.py` | Excel workbook: one data sheet per figure with a native chart, plus a Metadata sheet. CSV export too. |
+| `core/model.py` | `Project` → `Figure` (page, `Rect`, label, caption, axis titles/units, calibration) → `Series` (name, colour, marker, `Point`s in page coords, each with optional `ErrorBars`). `Figure.data(series)` gives values, `Figure.error_rows(series)` the error-bar values. |
+| `core/project_io.py` | `.figlift` JSON save/load (format-versioned: 1, or 2 when a point has error bars; PDF path absolute + relative to the project file; sha256 to find a moved PDF). |
+| `core/export_xlsx.py` | Excel workbook: one data sheet per figure with a native chart (error columns and chart error bars for series that have them), plus a Metadata sheet. CSV export too. |
 | `pdf/document.py` | `PdfDocument`: page sizes, `render(page, scale, clip)`, `text_in`, `words_in`, `caption_for`, `doi`, `title`; `sha256()`. Read-only. |
 | `bench/synth.py` | Phase 0: synthetic matplotlib figures with known true values, saved as a vector PDF and an image-only PDF, with `truth.json` (page coordinates of ticks and points). |
 | `bench/score.py` | Phase 0: scores an extraction against `truth.json` (error as % of axis range, or decades on log axes). Phase 1 scores a simulated user who clicks with noise. |
@@ -44,7 +44,7 @@ Roadmap and reasoning: `~/SyncThing/agent-wiki/projects/figlift/roadmap.md` (Bra
 
 ```python
 # core/project_io.py
-FORMAT = 1
+FORMAT = 2                                                       # newest format read; written: 1, or 2 with error bars
 EXTENSION = ".figlift"
 def save(project: Project, path: str | Path) -> Path            # atomic write (tmp + os.replace)
 def load(path: str | Path) -> Project                            # resolves pdf_path: absolute, then relative
@@ -80,6 +80,7 @@ def score_manual(case_dir, click_noise_pt: float = 0.1, seed: int = 0) -> CaseSc
 | `extract/raster.py` | Image figures: `render_region`, `dominant_colors`, `color_at`, `trace(doc, page, rect, color, kind="auto", seed=None, ...) -> Candidate | None`, `find_series(doc, page, rect, calibration=None) -> list[Candidate]`. Colour masks, axis/grid removal, column-wise line tracing, marker blobs. |
 | `extract/crossings.py` | Where curves cross or overlap, the hidden stretch is ambiguous. The tracer follows the curve with continuity (predicts the next y from the recent slope), marks columns where the curve can't be told apart (merged runs, covered by another colour), and fills them with a straight line (secant) between the nearest unambiguous points on each side. Those points get `filled=True`. |
 | `bench/crossings.py` | 8 crossing-line cases (`cross_NNN`: different colours, same colour, dashed, thick/thin, shallow and steep angles), same folder format as `synth.py`; `crossing_report` compares errors on filled vs clean points. CLI `figlift-cli bench crossings generate|report OUT`. |
+| `bench/errorbars.py` | 12 error-bar cases (`err_NNN`: y, x and both, unequal sides, log axes, caps or none, bars hidden behind the symbol, one-sided, open symbols), same folder format as `synth.py` plus each point's error values and bar-end page positions in `truth.json`; `score_errors` compares bar lengths in % of the axis range and counts missed and spurious sides. CLI `figlift-cli bench errorbars generate|score OUT [--method vector|raster]`. Gates as for series: vector 0.1 %, image 1 %. |
 | `bench/auto.py` | `score_auto(case_dir, method, calibration)` / `run_auto(...)`, CLI `figlift-cli bench score-auto OUT --method vector|raster [--calibration true|auto]`. Gates: vector 0.1 %, image 1 % of the axis range. |
 
 Notes: `raster.dominant_colors` returns `ColorShare(color, fraction)` with `.is_dark`/`.is_neutral`; `raster.trace` takes `tolerance` as an RGB distance (auto 22–60), `x_step_pt` (default 2 pt, Douglas–Peucker 0.05 pt first) and `bridge="secant"|"smooth"`; steep stretches are traced by rows. Candidate `style` keys: vector `marker_size`; raster `marker_size_pt`, `hollow`, `stroke_pt`, `tolerance`. Vector extraction reads the page through `doc._doc` (characters and drawings).
@@ -96,3 +97,26 @@ and exported in grey italics with a count on the Metadata sheet: they are an int
 - Vector extraction recognises Excel-style error bars that start at marker centres, filled tick shapes,
   dotted lines drawn dot by dot, and lines drawn as filled outlines (centreline). `caption_for` prefers real
   caption blocks over body text and the caption of the figure that contains a panel box.
+
+## Error bars (unreleased, after v0.4.4)
+- **Stored as positions.** `Point.err` is an `ErrorBars` (or None): `y` and `x` each hold the page positions
+  of up to two bar ends. In a project file a point is `[x, y]`, then `"filled"` and/or
+  `{"yerr": [[x, y], [x, y]], "xerr": [...]}` when they apply. Nothing else changes, so the format number is
+  2 only for a project that has error bars (`project_io.FORMAT_ERRORS`); older versions refuse those instead
+  of dropping the bars.
+- **Values are computed.** `Figure.error_rows(series)` returns `(x_minus, x_plus, y_minus, y_plus)` per row
+  of `data_rows` (same order), each the distance from the point to the bar's end along that axis through the
+  calibration, None where the figure shows no bar. Which end is "+" follows from the calibration, so
+  inverted and log axes need no special case.
+- **Candidates carry them.** `Candidate.errors` is a list parallel to `points` (`ErrorBars` or None);
+  `accept` copies it. `extract/vector.py`: `_error_bars` finds the bar strokes as before,
+  `_assign_error_bars` gives each to one data point (same colour first) and keeps the ends away from the
+  point; `_free_bar_crosses` takes short crossing x/y bars apart that had been grouped as a "+" symbol;
+  `_bar_on_symbol` keeps `_drop_arrows` from taking a bar that ends inside its symbol for an arrow. The
+  image tracer (`extract/raster.py`) still removes error bars and reads none.
+- **Export.** `export_xlsx._error_columns(figure, series)`: per axis one `±` column (both sides of every bar
+  equal within 2 % or half a point on the page) or a `−` and a `+` column, after the series' x and y. The
+  chart series gets custom error bars pointing at those columns (y, else x; openpyxl holds one set per
+  series), written with `plus` before `minus` as the schema orders them.
+- **On the figure.** `gui/page_view.py`: `ErrorBarItem` per point with bars, and `CandidateItem` draws a
+  candidate's bars, both through `paint_error_bars`. There is no editing of bars yet.

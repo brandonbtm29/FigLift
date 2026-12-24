@@ -1,7 +1,7 @@
 """Excel and CSV export of digitized data, with provenance.
 
-The workbook has one sheet per calibrated figure (its data in two columns per series plus a native
-Excel scatter chart of it) and a "Metadata" sheet recording where every number came from: the PDF and
+The workbook has one sheet per calibrated figure (its data in two columns per series, error columns
+after them for a series with error bars, plus a native Excel scatter chart of it) and a "Metadata" sheet recording where every number came from: the PDF and
 its DOI and fingerprint, the page and box of each figure, the calibration points, the method and an
 estimate of the resolution. Values are stored at full precision; only the display is rounded.
 """
@@ -18,6 +18,8 @@ from openpyxl import Workbook
 from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from openpyxl.chart import Reference, ScatterChart
 from openpyxl.chart import Series as ChartSeries
+from openpyxl.chart.data_source import NumDataSource, NumRef
+from openpyxl.chart.error_bar import ErrorBars
 from openpyxl.styles import Alignment, Font
 from openpyxl.utils import get_column_letter
 
@@ -27,6 +29,8 @@ from .model import Figure, Project, Series
 
 DASH = " – "  # between series name and axis header in column headers
 FILLED_FONT = Font(italic=True, color="808080")  # values bridged across a crossing (Point.filled)
+PLUS_MINUS, MINUS, PLUS = "±", "−", "+"   # in front of the axis header in an error column's header
+SYMMETRIC_PT = 0.5   # two sides of a bar that differ by less than this on the page count as one ± value
 HEADER_ROW = 3  # row 1: title, row 2: blank, row 3: column headers, data from row 4
 METADATA = "Metadata"
 CAPTION_CHARS = 200
@@ -113,6 +117,45 @@ def _headers(figure: Figure, series: Series) -> tuple[str, str]:
     return (f"{series.name}{DASH}{figure.axis_header('x')}", f"{series.name}{DASH}{figure.axis_header('y')}")
 
 
+def _error_columns(figure: Figure, series: Series) -> list[tuple[str, str, str, list[float | None]]]:
+    """The error columns of `series`, in sheet order: (axis, side, header, values), one value per data
+    row (None = the figure shows no bar there).
+
+    An axis whose bars all have two equal sides gets one ``±`` column; otherwise it gets a ``−`` and a
+    ``+`` column. "Equal" allows for what can't be read off the page: 2 % of the bar, or the value of
+    half a point (1/144 in) at that position. The ± value is the mean of the two sides.
+    """
+    if not series.has_errors():
+        return []
+    rows = figure.data_rows(series)
+    errors = figure.error_rows(series)
+    cal = figure.calibration
+    res = cal.resolution(step=SYMMETRIC_PT)
+    out = []
+    for k, axis in enumerate("xy"):
+        if not series.has_errors(axis):
+            continue
+        minus = [e[2 * k] for e in errors]
+        plus = [e[2 * k + 1] for e in errors]
+        log = (cal.x_scale, cal.y_scale)[k] == LOG
+        symmetric = True
+        for row, m, p in zip(rows, minus, plus):
+            if m is None and p is None:
+                continue
+            floor = res[k] * (abs(row[k]) if log else 1.0)
+            if m is None or p is None or abs(p - m) > 0.02 * max(p, m) + floor:
+                symmetric = False
+                break
+        head = f"{series.name}{DASH}{{}} {figure.axis_header(axis)}"
+        if symmetric:
+            out.append((axis, PLUS_MINUS, head.format(PLUS_MINUS),
+                        [None if m is None else (m + p) / 2 for m, p in zip(minus, plus)]))
+        else:
+            out.append((axis, MINUS, head.format(MINUS), minus))
+            out.append((axis, PLUS, head.format(PLUS), plus))
+    return out
+
+
 def _number_format(values: list[float]) -> str:
     """About 6 significant digits for the largest value of a column; scientific for extreme ranges."""
     mags = [abs(v) for v in values if v]
@@ -180,37 +223,44 @@ def _write_figure_sheet(ws, figure: Figure) -> None:
         title += f" — {_snippet(figure.caption)}"
     _put(ws, 1, 1, title).font = Font(bold=True, size=12)
 
-    columns: list[tuple[Series, list[tuple[float, float]], int]] = []
-    for i, s in enumerate(figure.series):
-        col = 2 * i + 1
+    columns: list[tuple[Series, list[tuple[float, float]], int, dict]] = []
+    col = 1
+    for s in figure.series:
         rows = figure.data_rows(s)
         data = [(x, y) for x, y, _ in rows]
-        columns.append((s, data, col))
-        for k, header in enumerate(_headers(figure, s)):
+        error_cols: dict[tuple[str, str], int] = {}   # (axis, side) -> sheet column
+        columns.append((s, data, col, error_cols))
+        cells = [(header, [xy[k] for xy in data], True) for k, header in enumerate(_headers(figure, s))]
+        for axis, side, header, values in _error_columns(figure, s):
+            error_cols[(axis, side)] = col + len(cells)
+            cells.append((header, values, False))
+        for k, (header, values, is_value) in enumerate(cells):
             c = _put(ws, HEADER_ROW, col + k, header)
             c.font = Font(bold=True)
             c.alignment = Alignment(wrap_text=True, vertical="bottom")
-            values = [xy[k] for xy in data]
-            fmt = _number_format(values)
+            fmt = _number_format([v for v in values if v is not None])
             for r, (v, row) in enumerate(zip(values, rows), start=HEADER_ROW + 1):
+                if v is None:   # no bar at this point: the cell stays empty
+                    continue
                 cell = ws.cell(row=r, column=col + k, value=float(v))
                 cell.number_format = fmt
-                if row[2]:  # bridged across a crossing or gap, not seen in the figure
+                if is_value and row[2]:  # bridged across a crossing or gap, not seen in the figure
                     cell.font = FILLED_FONT
             ws.column_dimensions[get_column_letter(col + k)].width = min(max(len(header) * 0.9 + 2, 12), 32)
+        col += len(cells)
     ws.freeze_panes = ws.cell(row=HEADER_ROW + 1, column=1)
 
-    plotted = [(s, data, col) for s, data, col in columns if data]
+    plotted = [(s, data, c, e) for s, data, c, e in columns if data]
     if not plotted:
         return
     chart = ScatterChart()
     chart.title = _clean(figure.label or ws.title)
     chart.style = 13
     chart.height, chart.width = 11, 17  # cm
-    for s, data, col in plotted:
+    for s, data, c, error_cols in plotted:
         first, last = HEADER_ROW + 1, HEADER_ROW + len(data)
-        xs = Reference(ws, min_col=col, min_row=first, max_row=last)
-        ys = Reference(ws, min_col=col + 1, min_row=first, max_row=last)
+        xs = Reference(ws, min_col=c, min_row=first, max_row=last)
+        ys = Reference(ws, min_col=c + 1, min_row=first, max_row=last)
         cs = ChartSeries(ys, xs, title=_clean(s.name))
         color = s.color.lstrip("#").upper() or "000000"
         cs.marker.symbol = MARKER_SYMBOLS.get(s.marker, "circle")
@@ -223,12 +273,18 @@ def _write_figure_sheet(ws, figure: Figure) -> None:
             cs.graphicalProperties.line.solidFill = color
             cs.graphicalProperties.line.width = 15875  # EMU, 1.25 pt
         cs.smooth = False
+        cs.errBars = _chart_error_bars(ws, error_cols, first, last)
         chart.series.append(cs)
 
     cal = figure.calibration
     chart.x_axis.axPos, chart.x_axis.majorGridlines = "b", None
     for axis, scale, k in ((chart.x_axis, cal.x_scale, 0), (chart.y_axis, cal.y_scale, 1)):
-        values = [xy[k] for _, data, _ in plotted for xy in data]
+        values = [xy[k] for _, data, _, _ in plotted for xy in data]
+        for s, data, _, error_cols in plotted:   # room for the error bars the chart draws
+            if any(a == "xy"[k] for a, _side in error_cols) and "xy"[k] == _chart_error_axis(error_cols):
+                for xy, e in zip(data, figure.error_rows(s)):
+                    values += [v for v in (xy[k] - (e[2 * k] or 0.0), xy[k] + (e[2 * k + 1] or 0.0))
+                               if scale != LOG or v > 0]
         axis.title = _clean(figure.axis_header("xy"[k]))
         axis.delete = False  # recent Excel hides axes unless this is explicit
         axis.crosses = "min"  # axes along the bottom/left edges, as in a paper figure
@@ -237,7 +293,35 @@ def _write_figure_sheet(ws, figure: Figure) -> None:
         if scale == LOG:
             axis.scaling.logBase = 10
         axis.scaling.min, axis.scaling.max, axis.majorUnit = _axis_limits(values, scale == LOG)
-    ws.add_chart(chart, f"{get_column_letter(2 * len(figure.series) + 2)}{HEADER_ROW}")
+    ws.add_chart(chart, f"{get_column_letter(col + 1)}{HEADER_ROW}")
+
+
+def _chart_error_axis(error_cols: dict[tuple[str, str], int]) -> str:
+    """The axis whose error bars the chart shows: "y" when the series has y bars, else "x", else ""."""
+    axes = {a for a, _side in error_cols}
+    return "y" if "y" in axes else ("x" if "x" in axes else "")
+
+
+# openpyxl writes ``minus`` before ``plus``; the file format's schema has ``plus`` first, and Excel reads
+# charts in schema order
+_ERROR_BAR_ORDER = ("errDir", "errBarType", "errValType", "noEndCap", "plus", "minus", "val", "spPr")
+
+
+def _chart_error_bars(ws, error_cols: dict[tuple[str, str], int], first: int, last: int) -> ErrorBars | None:
+    """Excel error bars for a chart series, pointing at its error columns (an empty cell counts as 0).
+    The y bars when the series has them, otherwise the x bars: a chart series written here holds one set."""
+    sheet = ws.title.replace("'", "''")
+    for axis in _chart_error_axis(error_cols):
+        cols = {side: c for (a, side), c in error_cols.items() if a == axis}
+        refs = {}
+        for side in (PLUS, MINUS):
+            c = get_column_letter(cols.get(PLUS_MINUS) or cols[side])
+            refs[side] = NumDataSource(numRef=NumRef(f=f"'{sheet}'!${c}${first}:${c}${last}"))
+        bars = ErrorBars(errDir=axis, errBarType="both", errValType="cust", noEndCap=False,
+                         plus=refs[PLUS], minus=refs[MINUS])
+        bars.__elements__ = _ERROR_BAR_ORDER   # on this object only
+        return bars
+    return None
 
 
 def _write_metadata(ws, project: Project, rows: list[tuple[Figure, str, str]]) -> None:
@@ -247,7 +331,10 @@ def _write_metadata(ws, project: Project, rows: list[tuple[Figure, str, str]]) -
                    "y increasing downward. Page numbers start at 1. Data values are computed from these "
                    "positions and each figure's calibration. Grey italic values were not visible in the "
                    "figure (e.g. where two curves cross) and were filled in along a straight line between the "
-                   "nearest clear points on either side.").font = Font(italic=True)
+                   "nearest clear points on either side. Columns headed ±, − or + hold the error bars drawn in "
+                   "the figure, as lengths in the axis's units computed from the positions of the bar ends: one "
+                   "± column when both sides of every bar are equal, otherwise a − and a + column. An empty "
+                   "cell means the figure shows no bar there.").font = Font(italic=True)
     pdf = Path(project.pdf_path) if project.pdf_path else None
     info = [("FigLift version", __version__),
             ("Export date", datetime.now().astimezone().isoformat(timespec="seconds")),
@@ -280,8 +367,7 @@ def _write_metadata(ws, project: Project, rows: list[tuple[Figure, str, str]]) -
         cal = fig.calibration
         box = ", ".join(f"{v:.2f}" for v in fig.rect.normalized().to_list())
         methods = ", ".join(sorted({s.method for s in fig.series})) or ""
-        counts = "; ".join(f"{s.name}: {len(s.points)}" + (f" ({n} filled)" if (n := sum(p.filled for p in s.points)) else "")
-                           for s in fig.series)
+        counts = "; ".join(f"{s.name}: {len(s.points)}" + _count_notes(s) for s in fig.series)
         values = [name, fig.label, fig.page + 1, box, _snippet(fig.caption, 500), fig.axis_header("x"),
                   fig.axis_header("y"), cal.x_scale, cal.y_scale, *(_cal_point_text(p) for p in
                   (cal.x1, cal.x2, cal.y1, cal.y2)), methods, counts,
@@ -326,6 +412,16 @@ def export_xlsx(project: Project, path: str | Path, figures: list[Figure] | None
     return path
 
 
+def _count_notes(series: Series) -> str:
+    """" (3 filled, 8 with error bars)" for the Metadata sheet, or ""."""
+    notes = []
+    if n := sum(p.filled for p in series.points):
+        notes.append(f"{n} filled")
+    if n := sum(1 for p in series.points if p.err):
+        notes.append(f"{n} with error bars")
+    return f" ({', '.join(notes)})" if notes else ""
+
+
 def _row_ranges(rows: list[int]) -> str:
     """[3, 4, 5, 9] -> "3-5, 9"."""
     out, start = [], rows[0]
@@ -339,7 +435,8 @@ def _row_ranges(rows: list[int]) -> str:
 def export_csv(project: Project, figure: Figure, path: str | Path) -> Path:
     """Write one figure's data as CSV: "# key: value" provenance lines, a header row, then the data.
 
-    Columns are the same as on the Excel sheet (x and y per series; shorter series leave blanks; sorted by
+    Columns are the same as on the Excel sheet (x and y per series, then its error columns if the series
+    has error bars; shorter series leave blanks; sorted by
     x unless the series keeps its point order). Text that a spreadsheet would run as a formula ("=...",
     "+...", "-...", "@...") gets an apostrophe in front (see :func:`csv_safe`). The file
     is UTF-8 with a byte-order mark so Excel shows the units correctly; read it in Python with
@@ -359,6 +456,9 @@ def export_csv(project: Project, figure: Figure, path: str | Path) -> Path:
             *((f"calibration {n}", _cal_point_text(p)) for n, p in
               (("X1", cal.x1), ("X2", cal.x2), ("Y1", cal.y1), ("Y2", cal.y2))),
             ("resolution", _resolution_text(figure))]
+    if any(s.has_errors() for s in figure.series):
+        meta.append(("error columns", "lengths of the error bars drawn in the figure, in the axis's units: one "
+                                      "± column when both sides are equal, otherwise a − and a + column"))
     for s in figure.series:   # points bridged across a crossing (grey italics in Excel): name the data rows
         rows = [i + 1 for i, (_x, _y, f) in enumerate(figure.data_rows(s)) if f]
         if rows:
@@ -369,6 +469,9 @@ def export_csv(project: Project, figure: Figure, path: str | Path) -> Path:
         header += _headers(figure, s)
         data = figure.data(s)
         columns += [[xy[0] for xy in data], [xy[1] for xy in data]]
+        for _axis, _side, head, values in _error_columns(figure, s):
+            header.append(head)
+            columns.append(values)
     n = max((len(c) for c in columns), default=0)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8-sig", newline="") as f:
@@ -378,5 +481,5 @@ def export_csv(project: Project, figure: Figure, path: str | Path) -> Path:
         w = csv.writer(f)
         w.writerow([csv_safe(h) for h in header])
         for r in range(n):
-            w.writerow([repr(c[r]) if r < len(c) else "" for c in columns])
+            w.writerow([repr(c[r]) if r < len(c) and c[r] is not None else "" for c in columns])
     return path

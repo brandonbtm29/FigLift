@@ -23,6 +23,14 @@ vector figures. So image extraction is core, and vector extraction is the exact,
 - Open (image tracer): labelled data point dropped as a legend sample; similar blues merge; open-axes plots miss the frame. Vector: Excel outer chart border mistaken for an inset; thin dashed leader lines come out as lines.
 - Speed: big multi-panel image boxes take 5–20 s in Find series; Phase 3 panel splitting will help.
 
+## Error bars (step 0 of the parallel plan, after v0.4.4, unreleased)
+- Done: error bars stored per point as bar-end positions (project format 2 only when a project has them),
+  read from vector figures, shown on the figure, exported as `±` or `−`/`+` columns with chart error bars.
+  Benchmark: `figlift-cli bench errorbars generate|score` (12 cases; vector 12/12, 294/294 bar sides exact).
+- Open: reading them from image figures (0/294; the tracer removes bars), editing bars by hand, bars in the
+  data table, a bar with one end exactly on its point (read as one-sided). FigLift's own reading uncertainty
+  per value is a separate thing: today it is one resolution figure per axis on the Metadata sheet.
+
 ## Notes for Phase 2 (original)
 - Extractors return `{series name: [(x, y), ...]}` in data units; score with
   `bench.score.score_series(load_truth(case_dir), extracted)` on `figure.pdf` (vector) and

@@ -13,6 +13,7 @@ import pymupdf
 import pytest
 
 from figlift.core.calibration import AxisPoint, Calibration
+from figlift.core.model import Figure, Rect
 from figlift.extract.base import LINE, MARKERS, accept
 from figlift.extract.vector import find_series, plot_area
 from figlift.pdf.document import PdfDocument
@@ -167,8 +168,11 @@ def test_error_bars_are_not_series(tmp_path):
     assert len(cands) == 1
     c = cands[0]
     assert len(c.points) == len(x)
-    assert "error bars" in c.notes
+    assert "error bars read on 8 points" in c.notes
     assert max_error(c, cal, x, y, (0, 10), (0, 10)) < 0.001
+    fig = Figure(page=0, rect=Rect(0, 0, 400, 300), calibration=cal)   # the bars' values, through the model
+    for row, e in zip(fig.error_rows(accept(c, fig)), err):
+        assert row[:2] == (None, None) and row[2:] == pytest.approx((e, e), abs=1e-4)
 
 
 def test_scatter_call_and_points_outside_axes(tmp_path):

@@ -122,7 +122,11 @@ def test_excel_error_bars_starting_at_the_marker_keep_the_markers(tmp_path):
         c = by_color[color]
         assert c.kind == MARKERS and c.marker == sym
         assert np.allclose(sorted(c.points), sorted((x, y) for x, y, _ in pts), atol=0.01)
-        assert "error bars found on" in c.notes
+        assert f"error bars read on {len(pts)} points" in c.notes
+        # each half starts at the symbol's centre: its far end is the bar's end, also for the 0.1 pt halves
+        for (x, y), e, (_, _, err) in zip(c.points, c.errors, sorted(pts)):
+            assert e.x == [] and sorted(q[1] for q in e.y) == pytest.approx([y - err, y + err], abs=0.01)
+            assert all(q[0] == pytest.approx(x, abs=0.01) for q in e.y)
 
 
 def test_matplotlib_style_caps_are_still_dropped(tmp_path):
