@@ -245,7 +245,7 @@ def test_worker_says_busy_while_quantabench_runs(ollama, monkeypatch):
 
 def test_worker_refuses_every_network_address():
     assert worker.resolve_bind("localhost") == "127.0.0.1"
-    assert worker.resolve_bind("100.90.226.110") == "100.90.226.110"
+    assert worker.resolve_bind("100.64.0.1") == "100.64.0.1"
     with pytest.raises(ValueError, match="every network"):
         worker.resolve_bind("::")
     with pytest.raises(ValueError):
@@ -347,7 +347,7 @@ def test_router_falls_back_to_this_computer_and_explains_when_nothing_is_free(ol
 
 def test_router_connects_to_the_ipv4_address():
     assert router.ipv4_url("http://localhost:8766") == "http://127.0.0.1:8766"
-    assert router.ipv4_url("http://100.90.226.110:8766") == "http://100.90.226.110:8766"
+    assert router.ipv4_url("http://100.64.0.1:8766") == "http://100.64.0.1:8766"
     assert router.ipv4_url("http://no-such-computer.invalid:8766") == "http://no-such-computer.invalid:8766"
 
 

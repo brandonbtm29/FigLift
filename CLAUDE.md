@@ -1,18 +1,18 @@
 # FigLift (code)
 
-Private repo `brandonbtm29/FigLift` (AGPL-3.0-or-later, decided 27 Oct 2026 because PyMuPDF is AGPL):
+Public repo `brandonbtm29/FigLift` (since 2 Dec 2026; AGPL-3.0-or-later, decided 27 Oct 2026 because PyMuPDF is AGPL):
 a local PySide6 app that lifts data out of figures in research PDFs into labeled Excel workbooks.
 Start with `docs/ARCHITECTURE.md` (how) and `docs/ROADMAP.md` (what's next).
 
 ## Layout rule (same as Brandon's other repos)
-- **Code** lives here: `GitHub Projects/FigLift` (Windows `C:\Users\Brand\GitHub Projects\FigLift`).
-  Syncs between machines through GitHub only.
+- **Code** lives here: `~/GitHub Projects/FigLift`. Syncs between machines through GitHub only.
+- **The repo is public:** no secrets, tokens, Tailscale addresses or paths with a user name in it, in docs and tests too.
 - **Settings** live in `~/SyncThing/FigLift/Settings/settings.json`. A gitignored
   `settings_location.json` in the repo root points there (Settings dialog > Settings folder).
 - **Projects, exports, examples, benchmark data** go to `~/SyncThing/FigLift/Projects`, `Exports`, `Examples`, `Benchmark`.
   `Examples/` holds 8 draft projects from random papers in Brandon's library (seed 20261029, see its README); `Benchmark/library_set.json`
-  is the real-paper answer key (23 boxed panels) for Phase 3. They reference PDFs in Brandon's Zotero storage,
-  `~/Zotero/storage/<key>/` (read-only; moved from `~/OneDrive/Documents/EndNote` on 2026-11-21, when he switched to Zotero).
+  is the real-paper answer key (23 boxed panels) for Phase 3. They reference the PDFs Zotero links to,
+  in `~/SyncThing/Zotero Library` (read-only; on NOVA and the MacBook; moved there on 2026-11-28).
   Never commit PDFs, `.figlift` projects, exports or settings. No publisher PDFs in tests.
 
 ## Run / test
