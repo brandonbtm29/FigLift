@@ -13,6 +13,7 @@ def _isolated_settings(tmp_path, monkeypatch):
     """Every test gets its own empty settings folder (never Brandon's SyncThing settings)."""
     monkeypatch.setenv("FIGLIFT_SETTINGS_DIR", str(tmp_path / "settings"))
     monkeypatch.setenv("FIGLIFT_NO_UPDATE_CHECK", "1")
+    monkeypatch.setenv("FIGLIFT_NO_ICON_REFRESH", "1")   # never touch the real app icon
     yield
 
 

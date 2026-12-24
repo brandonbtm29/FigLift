@@ -8,6 +8,22 @@ Versions follow [semantic versioning](https://semver.org): **MAJOR.MINOR.PATCH**
 
 Each release is tagged `vX.Y.Z` on GitHub; the app's **Update** button only sees those tags.
 
+## 0.4.4 - 2026-12-24
+
+FigLift shows its own name and icon.
+
+### Fixed
+- **Mac: the Dock, Cmd-Tab and the menu bar said "Python".** `FigLift.app` now runs FigLift inside its own
+  process, so they say FigLift. An existing `FigLift.app` is rebuilt the first time this version starts; close
+  FigLift and open it again to see it. This needs Apple's Command Line Tools; without them it stays as it was.
+- **Mac: `FigLift.app` had a blank icon.** Recent macOS versions refuse to make the icon file the way FigLift
+  did, so it now comes with one.
+- **Mac: restarting after an update** opens `FigLift.app` again with the same file, and `FigLift.command`
+  opens it too.
+- **Windows:** the taskbar ID is now `io.github.brandonbtm29.figlift`, as in the Mac app. If FigLift is pinned to
+  the taskbar, use *Settings > Create app icon*, then unpin it and pin it again. The desktop shortcut goes in the
+  desktop's *Custom User Interfaces* folder if there is one.
+
 ## 0.4.3 - 2026-12-23
 
 Another fix for the worker.

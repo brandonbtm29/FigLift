@@ -51,6 +51,7 @@ version = { attr = "figlift.__version__" }
 where = ["src"]
 
 [tool.setuptools.package-data]
+"figlift" = ["macos_launcher.c"]
 "figlift.gui" = ["resources/*"]
 
 [tool.pytest.ini_options]
@@ -73,4 +74,5 @@ ignore = [
 "tests/*" = ["S101", "S603", "S607"]
 "src/figlift/updater.py" = ["S603", "S607"]    # runs git and pip with fixed arguments
 "src/figlift/shortcuts.py" = ["S603", "S607"]  # runs powershell with fixed arguments
+"src/figlift/macos_app.py" = ["B008", "S603", "S607"]  # runs clang and codesign with fixed arguments; kept as in Florilegium
 "src/figlift/bench/*" = ["S311"]               # random numbers for synthetic figures, not crypto

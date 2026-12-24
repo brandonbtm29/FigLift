@@ -66,6 +66,7 @@ def main(argv: list[str] | None = None) -> int:
     app.setOrganizationName("FigLift")
     app.setApplicationVersion(__version__)
     app.setWindowIcon(app_icon())
+    shortcuts.refresh_in_background()      # macOS, after an update: FigLift.app may need the new launcher
 
     qt_args = app.arguments()[1:] if argv is None else args  # Qt removes its own options (-style …)
     window = make_window(files_to_open(qt_args))

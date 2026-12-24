@@ -1281,7 +1281,12 @@ class MainWindow(QMainWindow):
             return
         self._save_window_state()
         self._save_settings()
-        ok = QProcess.startDetached(sys.executable, self.restart_args(), str(Path.cwd()))
+        bundle = os.environ.get("APP_BUNDLE_PATH", "")       # set by the compiled launcher in FigLift.app
+        if sys.platform == "darwin" and bundle and Path(bundle).is_dir():
+            files = self.restart_args()[2:]                  # starting python itself would come back as "Python"
+            ok = QProcess.startDetached("/usr/bin/open", ["-n", bundle, *(["--args", *files] if files else [])])
+        else:
+            ok = QProcess.startDetached(sys.executable, self.restart_args(), str(Path.cwd()))
         ok = ok[0] if isinstance(ok, tuple) else ok
         if not ok:
             QMessageBox.warning(self, "Restart", "FigLift was updated but couldn't restart itself. Please start "

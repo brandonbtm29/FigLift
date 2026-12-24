@@ -28,4 +28,12 @@ if ! "$VENV/bin/python" -c "import figlift, PySide6, pymupdf, openpyxl, platform
 fi
 # App icon in ~/Applications, made once (Settings > Create app icon remakes it)
 [ -f "$VENV/.shortcut-made" ] || "$VENV/bin/python" -m figlift.shortcuts
+# On a Mac start FigLift.app, so the Dock says FigLift; starting Python directly makes it say Python
+APP="$HOME/Applications/FigLift.app"
+if [ "$(uname)" = Darwin ]; then
+  "$VENV/bin/python" -m figlift.shortcuts --refresh
+  if [ -x "$APP/Contents/MacOS/FigLift" ]; then
+    if [ $# -gt 0 ]; then open -n "$APP" --args "$@"; else open -n "$APP"; fi && exit 0
+  fi
+fi
 exec "$VENV/bin/python" -m figlift "$@"

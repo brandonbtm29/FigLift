@@ -508,6 +508,22 @@ def test_restart_after_update(win, paper, monkeypatch):
     assert started[0][1] == ["-m", "figlift", str(path.resolve())]
 
 
+def test_restart_opens_the_mac_app_again(win, paper, tmp_path, monkeypatch):
+    import sys
+
+    from PySide6.QtCore import QProcess
+
+    path, _truth = paper
+    win.open_pdf(path)
+    started = []
+    monkeypatch.setattr(QProcess, "startDetached", staticmethod(lambda *a: started.append(a) or (True, 1)))
+    monkeypatch.setattr("PySide6.QtWidgets.QApplication.quit", staticmethod(lambda: None))
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setenv("APP_BUNDLE_PATH", str(tmp_path))
+    win.restart_app()
+    assert started == [("/usr/bin/open", ["-n", str(tmp_path), "--args", str(path.resolve())])]
+
+
 # ---------------------------------------------------------------------- box editing, panel edits
 def test_resize_box_with_handle(win, paper, qapp):
     path, truth = paper

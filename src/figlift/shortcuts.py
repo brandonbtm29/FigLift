@@ -3,7 +3,9 @@
 - **Windows:** "FigLift" shortcuts on the Desktop and in the Start menu, with the
   app icon and the app's taskbar ID, so a pinned taskbar icon and the running window are one button.
 - **macOS:** ``~/Applications/FigLift.app`` (shows in Launchpad and Spotlight;
-  drag it to the Dock).
+  drag it to the Dock). Its executable is a small compiled launcher (``macos_launcher.c``, built by
+  ``macos_app.py``) that runs Python inside the bundle's own process, so the Dock, Cmd-Tab and the menu bar
+  say "FigLift". Without Apple's Command Line Tools it's a script that starts Python, which macOS calls "Python".
 - **Linux:** a ``.desktop`` entry in ``~/.local/share/applications``.
 
 Each one starts this Python environment with ``-m figlift``, so updates from the Update button are
@@ -12,23 +14,30 @@ picked up without remaking the icon. Run ``python -m figlift.shortcuts`` or use 
 
 from __future__ import annotations
 
+import logging
 import os
 import plistlib
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
-from . import __version__
+from . import __version__, macos_app
 from .updater import repo_root
 
 APP_NAME = "FigLift"
-APP_ID = "FigLift.App"            # Windows AppUserModelID; gui/app.py sets the same one
 BUNDLE_ID = "io.github.brandonbtm29.figlift"
+APP_ID = BUNDLE_ID                # Windows AppUserModelID; gui/app.py sets the same one
 OLD_NAMES: list[str] = []
 RESOURCES = Path(__file__).parent / "gui" / "resources"
 MARKER = ".shortcut-made"                    # in the venv: the launchers make the icon once, on first start
+ENV_NO_REFRESH = "FIGLIFT_NO_ICON_REFRESH"   # set in the tests, which must not touch the real icon
+MAC_INFO = {"NSLocalNetworkUsageDescription":
+            "Lets FigLift ask your other computers to suggest names for a figure, if you turn on AI labels."}
+
+log = logging.getLogger(__name__)
 
 
 class ShortcutError(RuntimeError):
@@ -103,7 +112,10 @@ namespace FigLiftLnk {
   }
 }
 "@
-$targets = if ($Dirs) { $Dirs -split ";" } else { @([Environment]::GetFolderPath("Desktop"), [Environment]::GetFolderPath("Programs")) }
+$desktop = [Environment]::GetFolderPath("Desktop")
+$sorted = Join-Path $desktop "Custom User Interfaces"   # a desktop folder for apps like this one, if there is one
+if (Test-Path $sorted -PathType Container) { $desktop = $sorted }
+$targets = if ($Dirs) { $Dirs -split ";" } else { @($desktop, [Environment]::GetFolderPath("Programs")) }
 foreach ($dir in $targets) {
   foreach ($old in ($OldNames -split ";")) {
     $o = Join-Path $dir "$old.lnk"
@@ -144,24 +156,40 @@ def _windows(dirs: list[Path] | None = None) -> list[Path]:
 
 
 # ------------------------------------------------------------------ macOS
-def mac_bundle(apps_dir: Path | None = None, python: Path | None = None, workdir: Path | None = None) -> Path:
-    """Write ``<apps_dir>/FigLift.app``. Works on any OS (tests build it on Linux)."""
+def _is_ours(app: Path) -> bool:
+    try:
+        return plistlib.loads((app / "Contents" / "Info.plist").read_bytes()).get("CFBundleIdentifier") == BUNDLE_ID
+    except (OSError, plistlib.InvalidFileException):
+        return False
+
+
+def mac_bundle(apps_dir: Path | None = None, python: Path | None = None, workdir: Path | None = None,
+               compiled: bool | None = None) -> Path:
+    """Write ``<apps_dir>/FigLift.app``. ``compiled`` (default: on a Mac with the Command Line Tools) builds the
+    compiled launcher; otherwise the bundle runs a script. The script form works on any OS (tests build it on
+    Linux)."""
     apps = Path(apps_dir or Path.home() / "Applications")
     app = apps / f"{APP_NAME}.app"
-    if app.exists():
-        info = app / "Contents" / "Info.plist"
+    if app.exists() and not _is_ours(app):
+        raise ShortcutError(f"{app} exists and wasn't made by this app; move it away first.")
+    # The venv's python as it is: resolving the link gives the Python it was made from, without FigLift in it
+    py, wd = Path(python or _gui_python()), Path(workdir or _workdir())
+    if compiled is None:
+        compiled = sys.platform == "darwin" and macos_app.can_build()
+    if compiled:
         try:
-            ours = plistlib.loads(info.read_bytes()).get("CFBundleIdentifier") == BUNDLE_ID
-        except (OSError, plistlib.InvalidFileException):
-            ours = False
-        if not ours:
-            raise ShortcutError(f"{app} exists and wasn't made by this app; move it away first.")
+            return macos_app.build_app(name=APP_NAME, bundle_id=BUNDLE_ID, python=py, arguments=["-m", "figlift"],
+                                       workdir=wd, version=__version__, icon_icns=RESOURCES / "figlift.icns",
+                                       extra_info=MAC_INFO, dest_dir=apps)
+        except (OSError, subprocess.CalledProcessError) as exc:
+            log.warning("Couldn't build the compiled app launcher (%s); making the script one instead",
+                        getattr(exc, "stderr", "") or exc)
+    if app.exists():
         shutil.rmtree(app)
     macos, res = app / "Contents" / "MacOS", app / "Contents" / "Resources"
     macos.mkdir(parents=True)
     res.mkdir()
     exe = macos / "launcher"
-    py, wd = Path(python or _gui_python()), Path(workdir or _workdir())
     exe.write_text("#!/bin/bash\n"
                    f"# Made by {APP_NAME} {__version__} (python -m figlift.shortcuts). Starts the app from:\n"
                    f'cd "{wd}" 2>/dev/null || cd "$HOME"\n'
@@ -171,30 +199,46 @@ def mac_bundle(apps_dir: Path | None = None, python: Path | None = None, workdir
         "CFBundleName": APP_NAME, "CFBundleDisplayName": APP_NAME, "CFBundleIdentifier": BUNDLE_ID,
         "CFBundleExecutable": "launcher", "CFBundleIconFile": "figlift.icns", "CFBundlePackageType": "APPL",
         "CFBundleShortVersionString": __version__, "CFBundleVersion": __version__,
-        "LSMinimumSystemVersion": "10.15", "NSHighResolutionCapable": True,
+        "LSMinimumSystemVersion": "10.15", "NSHighResolutionCapable": True, **MAC_INFO,
     }
-    # Info.plist first: it marks the bundle as ours, so a failed icon step can be redone next time
     (app / "Contents" / "Info.plist").write_bytes(plistlib.dumps(plist))
-    _write_icns(RESOURCES / "figlift_1024.png", res / "figlift.icns")
+    shutil.copyfile(RESOURCES / "figlift.icns", res / "figlift.icns")
     os.utime(app)  # nudge Finder to pick up the icon
     return app
 
 
-def _write_icns(png: Path, icns: Path) -> bool:
-    """Convert the app icon to .icns with Pillow if installed (it is not a runtime dependency), else
-    with macOS's own ``sips``. Without either the app still works, with a generic icon."""
+def _starts(app: Path, python: Path) -> bool:
+    """Does this FigLift.app start `python`? Another copy of FigLift (a test clone) must leave it alone."""
+    info = plistlib.loads((app / "Contents" / "Info.plist").read_bytes())
+    if "LauncherPython" in info:
+        return info["LauncherPython"] == str(python)
+    script = app / "Contents" / "MacOS" / "launcher"
+    return script.is_file() and f'"{python}"' in script.read_text(encoding="utf-8")
+
+
+def refresh_mac_bundle(apps_dir: Path | None = None) -> Path | None:
+    """Rebuild an existing FigLift.app that isn't the compiled launcher for this Python environment: one made by
+    an older FigLift, or from before the environment's Python changed version. Never makes an icon that isn't
+    there, and never raises."""
+    if sys.platform != "darwin" or os.environ.get(ENV_NO_REFRESH, "").strip():
+        return None
     try:
-        from PIL import Image
-    except ImportError:
-        sips = shutil.which("sips")
-        if sips is None:
-            return False
-        r = subprocess.run([sips, "-s", "format", "icns", str(png), "--out", str(icns)],
-                           capture_output=True, timeout=60)
-        return r.returncode == 0
-    with Image.open(png) as im:
-        im.convert("RGBA").save(icns, format="ICNS")
-    return True
+        app = Path(apps_dir or Path.home() / "Applications") / f"{APP_NAME}.app"
+        if not app.exists() or not _is_ours(app) or not _starts(app, _gui_python()) or not macos_app.can_build():
+            return None
+        if macos_app.bundle_is_current(app, _gui_python()):
+            return None
+        made = mac_bundle(apps_dir, compiled=True)
+        log.info("Updated the app icon: %s", made)
+        return made
+    except Exception as exc:  # an icon problem must never stop the app
+        log.warning("Couldn't update the app icon: %s", exc)
+        return None
+
+
+def refresh_in_background() -> None:
+    """:func:`refresh_mac_bundle` at each start, without making the app start slower."""
+    threading.Thread(target=refresh_mac_bundle, name="app-icon", daemon=True).start()
 
 
 # ------------------------------------------------------------------ Linux
@@ -236,7 +280,11 @@ def where() -> str:
     return "in your applications menu"
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    """``python -m figlift.shortcuts`` makes the icon; ``--refresh`` only updates one that is out of date."""
+    if "--refresh" in (sys.argv[1:] if argv is None else argv):
+        refresh_mac_bundle()
+        return 0
     try:
         made = create()
     except Exception as exc:
