@@ -7,7 +7,6 @@ import errno
 import json
 import socket
 import threading
-import time
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -252,36 +251,119 @@ def test_worker_refuses_every_network_address():
         worker.resolve_bind("my-laptop")
 
 
-def test_worker_waits_while_its_address_is_not_ready(monkeypatch):
+class Clock:
+    """Stands in for ``time`` in the worker, so waiting hours takes no time."""
+
+    def __init__(self):
+        self.now = 1000.0
+        self.sleeps = []
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    c = Clock()
+    monkeypatch.setattr(worker, "time", c)
+    return c
+
+
+NO_ADDRESS = "Tailscale has no IPv4 address yet (is it running and logged in?): NoState"
+
+
+def test_worker_waits_while_its_address_is_not_ready(monkeypatch, clock):
     # NOVA 2026-11-25: at login Tailscale knew the address before Windows had put it on the adapter
     calls, said = [], []
     def fake_make_server(host, port, state):
         calls.append(host)
         if len(calls) < 3:
-            err = OSError(errno.EADDRNOTAVAIL, "The requested address is not valid in its context")
-            raise err
+            raise OSError(errno.EADDRNOTAVAIL, "The requested address is not valid in its context")
         return "server"
+    monkeypatch.setattr(worker, "tailscale_ipv4", lambda: "100.64.0.1" if len(calls) < 2 else "100.64.0.2")
     monkeypatch.setattr(worker, "make_server", fake_make_server)
-    deadline = time.monotonic() + 30
-    assert worker.listen("100.64.0.1", 8766, None, deadline, said.append, pause=0) == "server"
-    assert len(calls) == 3 and len(said) == 1 and "isn't on a network adapter yet" in said[0]
+    assert worker.start_server("tailscale", 8766, None, say=said.append) == "server"
+    assert calls == ["100.64.0.1", "100.64.0.1", "100.64.0.2"]      # looked up again on every try
+    assert len(said) == 1 and "100.64.0.1 isn't on a network adapter yet" in said[0]
 
 
-def test_worker_gives_up_on_other_errors_and_after_the_wait(monkeypatch):
-    def in_use(host, port, state):
-        raise OSError(errno.EADDRINUSE, "Address already in use")
-    monkeypatch.setattr(worker, "make_server", in_use)
-    with pytest.raises(OSError) as e:
-        worker.listen("100.64.0.1", 8766, None, time.monotonic() + 30, pause=0)
-    assert e.value.errno == errno.EADDRINUSE
-    def not_ready(host, port, state):
-        raise OSError(errno.EADDRNOTAVAIL, "not valid")
-    monkeypatch.setattr(worker, "make_server", not_ready)
-    with pytest.raises(OSError):
-        worker.listen("100.64.0.1", 8766, None, time.monotonic() - 1, pause=0)
+def test_worker_keeps_waiting_for_a_slow_tailscale(monkeypatch, clock):
+    # NOVA 2026-12-09: Tailscale had no address 2 minutes after login; the worker quit and stayed off for 20 hours
+    said, up_at = [], clock.now + 3 * 3600
+    def tailscale_ipv4():
+        if clock.now < up_at:
+            raise RuntimeError(NO_ADDRESS)
+        return "100.64.0.1"
+    monkeypatch.setattr(worker, "tailscale_ipv4", tailscale_ipv4)
+    monkeypatch.setattr(worker, "make_server", lambda host, port, state: host)
+    assert worker.start_server("tailscale", 8766, None, say=said.append) == "100.64.0.1"
+    assert clock.now - up_at < worker.RETRY_LATER + 1
+    assert clock.sleeps[0] == worker.RETRY and clock.sleeps[-1] == worker.RETRY_LATER
+    assert 10 <= len(said) <= 20 and "NoState" in said[0]           # a reminder now and then, not every try
+
+
+def test_worker_gives_up_when_waiting_will_not_help(monkeypatch, clock):
+    def fails(exc):
+        def make_server(host, port, state):
+            raise exc
+        return make_server
+    monkeypatch.setattr(worker, "tailscale_ipv4", lambda: "100.64.0.1")
+    monkeypatch.setattr(worker, "make_server", fails(OSError(errno.EADDRINUSE, "Address already in use")))
+    with pytest.raises(OSError) as e:                               # at once
+        worker.start_server("tailscale", 8766, None)
+    assert e.value.errno == errno.EADDRINUSE and clock.sleeps == []
+    with pytest.raises(ValueError, match="every network"):          # at once
+        worker.start_server("::", 8766, None)
+    assert clock.sleeps == []
+
+    monkeypatch.setattr(worker, "make_server", fails(OSError(errno.EADDRNOTAVAIL, "not valid")))
+    with pytest.raises(OSError):                                    # a typed address: may be a typo
+        worker.start_server("100.64.0.9", 8766, None)
+    assert worker.GRACE <= sum(clock.sleeps) <= worker.GRACE + worker.RETRY_LATER
+    clock.sleeps.clear()
+    with pytest.raises(OSError):                                    # --tailscale-wait 20
+        worker.start_server("tailscale", 8766, None, wait=20)
+    assert 20 <= sum(clock.sleeps) <= 25
+
+
+def test_worker_gives_up_without_tailscale(monkeypatch, clock):
+    monkeypatch.setattr(worker, "tailscale_executable", lambda: None)
+    with pytest.raises(worker.TailscaleMissing, match="not installed"):
+        worker.start_server("tailscale", 8766, None)
+    assert worker.GRACE <= sum(clock.sleeps) <= worker.GRACE + worker.RETRY_LATER
+
+
+def test_worker_survives_tailscale_updating_itself_while_it_waits(monkeypatch, clock):
+    began = clock.now
+    def tailscale_ipv4():                 # an hour without an address, a minute without the program, then up
+        waited = clock.now - began
+        if waited < 3600:
+            raise RuntimeError(NO_ADDRESS)
+        if waited < 3660:
+            raise worker.TailscaleMissing("Tailscale is not installed")
+        return "100.64.0.1"
+    monkeypatch.setattr(worker, "tailscale_ipv4", tailscale_ipv4)
+    monkeypatch.setattr(worker, "make_server", lambda host, port, state: host)
+    assert worker.start_server("tailscale", 8766, None) == "100.64.0.1"
+
+
+def test_windows_address_error_counts_as_not_ready():
     win = OSError(errno.EINVAL, "x")
     win.winerror = 10049
     assert worker._address_not_ready(win)
+
+
+def test_stopping_a_waiting_worker_is_not_an_error(monkeypatch, capsys):
+    def ctrl_c(*_a, **_k):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(worker, "start_server", ctrl_c)
+    monkeypatch.setattr(worker, "_setup_logging", lambda: None)
+    assert worker.main([]) == 0
+    assert "FigLift worker stopped" in capsys.readouterr().out
 
 
 def test_token_is_made_once_and_never_saved_away():

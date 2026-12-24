@@ -58,11 +58,19 @@ TAILSCALE_PATHS = {
     "darwin": ["/Applications/Tailscale.app/Contents/MacOS/Tailscale"],
 }
 
+GRACE = 120.0                  # seconds to wait for what may never come: no Tailscale here, a typed --bind address
+RETRY, RETRY_LATER = 5.0, 30.0  # seconds between tries: in the first GRACE seconds, then after them
+REMIND = 600.0                 # while waiting, say so again this often (not on every try: it fills the log)
+
 log = logging.getLogger("figlift.worker")
 
 
 def _noop(_msg: str) -> None:
     pass
+
+
+class TailscaleMissing(RuntimeError):
+    """No ``tailscale`` program on this computer, so waiting for an address is unlikely to help."""
 
 
 # -------------------------------------------------------------------- address and token
@@ -80,8 +88,8 @@ def tailscale_ipv4(timeout: float = 10.0) -> str:
     """This computer's Tailscale IPv4 address (``tailscale ip -4``)."""
     exe = tailscale_executable()
     if exe is None:
-        raise RuntimeError("Tailscale is not installed (no `tailscale` command); install it, or use "
-                           "--bind localhost for a test on this computer")
+        raise TailscaleMissing("Tailscale is not installed (no `tailscale` command); install it, or use "
+                               "--bind localhost for a test on this computer")
     try:
         proc = subprocess.run([exe, "ip", "-4"], capture_output=True, text=True, timeout=timeout,  # noqa: S603
                               check=False, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -97,21 +105,12 @@ def tailscale_ipv4(timeout: float = 10.0) -> str:
                        + (f": {detail[-1]}" if detail else ""))
 
 
-def resolve_bind(bind: str, allow_any: bool = False, tailscale_wait: float = 0.0,
-                 say: Callable[[str], None] = _noop) -> str:
+def resolve_bind(bind: str, allow_any: bool = False) -> str:
     """``tailscale`` (this computer's 100.x address), ``localhost`` (127.0.0.1) or an IP address. An
     every-network address (0.0.0.0, ::) only with ``allow_any``."""
     bind = (bind or "tailscale").strip()
     if bind == "tailscale":
-        deadline = time.monotonic() + max(0.0, tailscale_wait)
-        while True:
-            try:
-                return tailscale_ipv4()
-            except RuntimeError as exc:
-                if time.monotonic() >= deadline:
-                    raise
-                say(f"{exc}; retrying")
-                time.sleep(5.0)
+        return tailscale_ipv4()
     if bind == "localhost":
         return "127.0.0.1"
     try:
@@ -278,25 +277,50 @@ def _address_not_ready(exc: OSError) -> bool:
     return exc.errno == errno.EADDRNOTAVAIL or getattr(exc, "winerror", None) == 10049
 
 
-def listen(host: str, port: int, state: WorkerState, deadline: float,
-           say: Callable[[str], None] = _noop, pause: float = 2.0) -> ThreadingHTTPServer:
-    """:func:`make_server`, waiting until ``deadline`` (``time.monotonic()``) while the address isn't ready.
+def _wait_limit(exc: Exception, bind: str, wait: float | None) -> float | None:
+    """How many seconds to keep trying after ``exc``: ``None`` = for as long as it takes, 0 = don't."""
+    if isinstance(exc, OSError):
+        if not _address_not_ready(exc):
+            return 0.0                              # the port is in use, say: waiting won't help
+    elif not isinstance(exc, RuntimeError):
+        return 0.0                                  # a bad --bind
+    if wait is not None:
+        return max(0.0, wait)
+    if isinstance(exc, TailscaleMissing) or (bind or "tailscale").strip() != "tailscale":
+        return GRACE
+    return None
 
-    At login Tailscale can report this computer's address a few seconds before Windows has given it to the
-    Tailscale adapter; binding then fails with WinError 10049 (2026-11-25 on NOVA: the worker quit for good).
-    Any other error (the port in use, say) is raised at once.
+
+def start_server(bind: str, port: int, state: WorkerState, allow_any: bool = False, wait: float | None = None,
+                 say: Callable[[str], None] = _noop) -> ThreadingHTTPServer:
+    """Listen on ``bind``, waiting while this computer's Tailscale address isn't there yet.
+
+    At login Tailscale can still be starting (2026-12-09 on NOVA: no address for over 2 minutes), or know the
+    address a few seconds before Windows has given it to the Tailscale adapter, when binding fails with
+    WinError 10049 (2026-11-25 on NOVA). Windows doesn't start a scheduled task again after an error, so a
+    worker that gives up stays off until the next login: with ``wait=None`` it keeps trying. The address is
+    looked up again on every try, because it can change while waiting. What waiting won't fix (the port in
+    use, a bad ``bind``) is raised at once; no Tailscale program or a typed address after ``GRACE`` seconds.
     """
-    told = False
+    began = since = time.monotonic()                # since: when the present kind of trouble started
+    trouble, told, told_at = None, "", 0.0
     while True:
+        host = ""
         try:
+            host = resolve_bind(bind, allow_any)
             return make_server(host, port, state)
-        except OSError as exc:
-            if not _address_not_ready(exc) or time.monotonic() >= deadline:
+        except (RuntimeError, ValueError, OSError) as exc:
+            now = time.monotonic()
+            if type(exc) is not trouble:            # e.g. Tailscale's program is away while it updates itself
+                trouble, since = type(exc), now
+            limit = _wait_limit(exc, bind, wait)
+            if limit is not None and now - (since if wait is None else began) >= limit:
                 raise
-            if not told:
-                say(f"{host} isn't on a network adapter yet ({exc}); waiting for it")
-                told = True
-            time.sleep(pause)
+            why = f"{host} isn't on a network adapter yet ({exc})" if isinstance(exc, OSError) else str(exc)
+            if why != told or now - told_at >= REMIND:
+                say(f"{why}; still trying")
+                told, told_at = why, now
+            time.sleep(RETRY if now - began < GRACE else RETRY_LATER)
 
 
 def _setup_logging() -> Path | None:
@@ -322,8 +346,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--bind", default="tailscale", help="tailscale (default), localhost or an IP address")
     p.add_argument("--port", type=int, default=s.ai.worker_port or DEFAULT_PORT)
     p.add_argument("--ollama", default=s.ai.ollama_url, help="this computer's Ollama (default from settings)")
-    p.add_argument("--tailscale-wait", type=float, default=120.0,
-                   help="seconds to wait at login for Tailscale and its network adapter (default 120)")
+    p.add_argument("--tailscale-wait", type=float, default=None, metavar="SECONDS",
+                   help="give up when this computer has no Tailscale address after this long (default: keep trying)")
     p.add_argument("--allow-any-address", action="store_true", help="allow 0.0.0.0 / :: (not recommended)")
     args = p.parse_args(argv)
 
@@ -333,15 +357,17 @@ def main(argv: list[str] | None = None) -> int:
             print(msg, flush=True)
 
     logfile = _setup_logging()
-    deadline = time.monotonic() + max(0.0, args.tailscale_wait)  # one wait for Tailscale and its adapter
     try:
         token = ensure_token(say)
-        host = resolve_bind(args.bind, args.allow_any_address, args.tailscale_wait, say)
         state = WorkerState(Ollama(args.ollama), token, s.ai.busy_processes or busy_mod.DEFAULT_BUSY_PROCESSES)
-        server = listen(host, args.port, state, deadline, say)
+        server = start_server(args.bind, args.port, state, args.allow_any_address, args.tailscale_wait, say)
     except (RuntimeError, ValueError, OSError) as exc:
         say(f"FigLift worker didn't start: {exc}")
         return 2
+    except KeyboardInterrupt:                 # Ctrl+C while waiting for Tailscale
+        say("FigLift worker stopped")
+        return 0
+    host = server.server_address[0]
     st = state.status()
     say(f"FigLift worker {__version__} on http://{host}:{args.port} for {state.computer}; Ollama "
         f"{st['ollama'] or 'not answering'}; models: {', '.join(st['models']) or 'none'}"

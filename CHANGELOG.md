@@ -8,6 +8,16 @@ Versions follow [semantic versioning](https://semver.org): **MAJOR.MINOR.PATCH**
 
 Each release is tagged `vX.Y.Z` on GitHub; the app's **Update** button only sees those tags.
 
+## 0.4.3 - 2026-12-23
+
+Another fix for the worker.
+
+### Fixed
+- **The worker could still stay off after a restart (Windows).** When Tailscale took longer than 2 minutes to
+  start, the worker gave up and stayed off until the next login. It now keeps trying until Tailscale has an
+  address, and notes in `worker.log` that it's waiting. It still stops when waiting won't help, such as when
+  the port is in use. `--tailscale-wait SECONDS` sets a limit if you want one.
+
 ## 0.4.2 - 2026-11-27
 
 Better AI label suggestions, measured on two sets of 23 figures from real papers.
