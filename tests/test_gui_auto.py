@@ -557,3 +557,48 @@ def test_worker_opens_its_own_pdf(win, paper, fakes):
     assert doc._doc.is_closed                       # closed again after the job
     assert seen["thread"] is not threading.main_thread()
     assert "No series found" in auto.msg_label.text()
+
+
+# ---------------------------------------------------------------------- error bars
+def test_error_bars_are_drawn_on_candidates_and_series(win, paper, qapp):
+    """The bar ends that give the error values are shown over the figure: on a found series before it is
+    accepted, and on the points afterwards. The picture is checked by its pixels."""
+    from figlift.core.model import ErrorBars
+    from figlift.extract.base import MARKERS, VECTOR, accept
+    from figlift.gui.page_view import ErrorBarItem, Preview
+
+    fig, truth = open_figure(win, paper)
+    win.editor.set_calibration(fig, true_calibration(truth))
+    xy = [(px, py) for _x, _y, px, py in truth["series"]["A"]]
+    errors = [ErrorBars(y=[(px, py - 14), (px, py + 9)]) for px, py in xy]
+    errors[-1] = None
+    cand = Candidate("Bars", "#D55E00", MARKERS, xy, VECTOR, errors=errors)
+
+    def orange_at(px, py) -> bool:
+        """Is there orange within two pixels of this page position on screen?"""
+        img = win.view.viewport().grab().toImage()
+        v = win.view.mapFromScene(px, py)
+        for dx in range(-2, 3):
+            for dy in range(-2, 3):
+                c = img.pixelColor(v.x() + dx, v.y() + dy)
+                if c.red() > 180 and c.red() - c.blue() > 70 and c.green() < 200:   # orange, also thinned
+                    return True
+        return False
+
+    px, py = xy[0]
+    assert not orange_at(px, py - 14)
+    win.view.set_preview(Preview(fig, [cand], 0))
+    qapp.processEvents()
+    assert len(preview_of(win, CandidateItem)) == 1
+    assert orange_at(px, py - 14) and orange_at(px, py + 9) and orange_at(px, py - 11)  # ends and the bar
+    assert not orange_at(xy[-1][0], xy[-1][1] - 14)                                      # a point without bars
+
+    win.view.set_preview(None)
+    s = accept(cand, fig)
+    s.color = "#D55E00"
+    win.view.rebuild_figure(fig)
+    qapp.processEvents()
+    bars = [it for it in win.view.items_for(fig).bars if isinstance(it, ErrorBarItem)]
+    assert len(bars) == len(xy) - 1
+    assert orange_at(px, py - 14) and orange_at(px, py + 9)
+    assert fig.error_rows(s)[0][2] is not None and fig.error_rows(s)[-1] == (None, None, None, None)

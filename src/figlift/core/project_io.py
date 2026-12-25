@@ -10,6 +10,10 @@ It stores where the PDF is in two ways, because papers move around:
   renamed or moved (see :func:`find_moved_pdf`).
 
 Data values are not stored, only page positions and calibrations (see ``model.py``).
+
+File formats: 1 is the original. 2 adds error bars to points (``[x, y, {"yerr": [[x, y], [x, y]]}]``). A
+project is written as format 2 only when a point has error bars, so every other project stays readable by
+older versions, and an older FigLift refuses a file with error bars instead of dropping them silently.
 """
 
 from __future__ import annotations
@@ -23,7 +27,8 @@ from pathlib import Path
 from .. import __version__
 from .model import Figure, Project
 
-FORMAT = 1
+FORMAT = 2          # the newest file format this version reads
+FORMAT_ERRORS = 2   # points may carry error bars (their ends as page positions); written only when some do
 EXTENSION = ".figlift"
 APP = "FigLift"
 
@@ -47,9 +52,10 @@ def to_dict(project: Project, project_file: Path) -> dict:
         from ..pdf.document import sha256
 
         project.pdf_sha256 = sha256(pdf_abs)
+    has_errors = any(s.has_errors() for f in project.figures for s in f.series)
     return {
         "app": APP,
-        "format": FORMAT,
+        "format": FORMAT_ERRORS if has_errors else 1,
         "app_version": __version__,
         "saved": datetime.now().astimezone().isoformat(timespec="seconds"),
         "pdf": {

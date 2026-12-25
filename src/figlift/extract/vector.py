@@ -59,6 +59,7 @@ from functools import cached_property
 import numpy as np
 import pymupdf
 
+from ..core.model import ErrorBars
 from .axes import parse_number
 from .base import LINE, MARKERS, VECTOR, Candidate
 
@@ -1106,8 +1107,59 @@ def _drop_tables(pieces: list[_Piece]) -> None:
                 p.removed = "table"
 
 
+def _point_symmetric(p: _Piece) -> bool:
+    """True if the outline looks the same turned half round about its box centre (circle, square,
+    diamond, hexagon): a plotted symbol. An arrowhead points one way and doesn't."""
+    pts = np.asarray(p.pts, dtype=float)
+    if len(pts) < 3 or p.size <= 0:
+        return False
+    a, b = pts, np.roll(pts, -1, axis=0)
+    ab = b - a
+    ab2 = np.maximum(np.einsum("ij,ij->i", ab, ab), 1e-300)
+    mirrored = 2 * np.asarray(p.center) - pts
+    ap = mirrored[:, None, :] - a[None, :, :]
+    t = np.clip(np.einsum("ijk,jk->ij", ap, ab) / ab2, 0.0, 1.0)
+    d = ap - t[:, :, None] * ab[None, :, :]
+    return float(np.sqrt(np.einsum("ijk,ijk->ij", d, d)).min(axis=1).max()) <= 0.08 * p.size
+
+
+def _bar_on_symbol(p: _Piece, head: _Piece, k_end: int) -> bool:
+    """True if stroke `p`, whose end `k_end` lies inside `head`, is an error bar on a plotted symbol and
+    not an arrow's shaft.
+
+    An error bar is parallel to an axis and aimed at the symbol's centre. It either starts at the centre
+    (a bar drawn on one side only; Excel draws each half that way) or runs through it and stops inside
+    the symbol (its short side stays hidden behind the symbol). A stroke centred on the symbol is a bar
+    or the cap of a short one. An arrow's shaft stops short of the head's centre or runs on to its tip. A head that looks the same turned half round (circle, square,
+    diamond) has no tip.
+    """
+    a, b = np.asarray(p.pts[k_end], dtype=float), np.asarray(p.pts[1 - k_end], dtype=float)
+    if min(abs(a[0] - b[0]), abs(a[1] - b[1])) >= 0.05:
+        return False
+    d = (a - b) / max(float(np.hypot(*(a - b))), 1e-9)       # along the stroke, into the head
+    x0, y0, x1, y1 = head.bbox
+    reach = abs(d[0]) * (x1 - x0) / 2 + abs(d[1]) * (y1 - y0) / 2
+    centres = [np.asarray(head.center)]
+    v = _distinct_vertices(head.pts)
+    if len(v) == 3:                                          # an equilateral triangle sits on its centroid
+        centres.append(np.mean(v, axis=0))
+    for c in centres:
+        rel = a - c
+        if abs(float(((a + b) / 2 - c) @ d)) < 0.3:          # centred on the symbol: a cap, or a short bar
+            return True
+        if abs(float(rel[0] * d[1] - rel[1] * d[0])) > 0.3:  # not aimed at the centre
+            continue
+        along = float(rel @ d)
+        if abs(along) < 0.3:
+            return True
+        if along > 0 and (_point_symmetric(head) or along < reach - 0.1 * head.size):
+            return True
+    return False
+
+
 def _drop_arrows(pieces: list[_Piece], small: float) -> None:
-    """Annotation arrows: a straight stroke with a small filled head of its colour at one end only."""
+    """Annotation arrows: a straight stroke with a small filled head of its colour at one end only.
+    Error bars that end inside their own symbol are left alone (:func:`_bar_on_symbol`)."""
     heads = [p for p in pieces if not p.removed and p.closed and p.fill and p.size <= small]
     if not heads:
         return
@@ -1121,6 +1173,9 @@ def _drop_arrows(pieces: list[_Piece], small: float) -> None:
                              & (hb[:, 1] - 0.5 <= e[1]) & (e[1] <= hb[:, 3] + 0.5))[0]
             ends.append([k for k in hit if heads[k].fill == p.stroke and not heads[k].removed])
         if bool(ends[0]) != bool(ends[1]):
+            k_end = 0 if ends[0] else 1
+            if any(_bar_on_symbol(p, heads[k], k_end) for k in ends[k_end]):
+                continue
             p.removed = "arrow"
             for k in ends[0] or ends[1]:
                 heads[k].removed = "arrow"
@@ -1591,7 +1646,7 @@ def find_series(doc, page: int, rect, calibration=None) -> list[Candidate]:
             line_sets.append((key, lines))
         loose_all += [(key, p) for p in loose + solo]
 
-    bars, marker_sets, loose_left = _error_bars(marker_sets, line_sets, loose_all)
+    bars, marker_sets, loose_left, cap_sizes = _error_bars(marker_sets, line_sets, loose_all)
     n_bars = len(bars)
 
     # remaining loose segments are pieces of lines
@@ -1668,7 +1723,7 @@ def find_series(doc, page: int, rect, calibration=None) -> list[Candidate]:
 
     cands = _fold_lines_into_markers(cands)
     if n_bars:
-        _note_error_bars(cands, bars)
+        _assign_error_bars(cands, bars, cap_sizes)
     if calibration is not None:
         _drop_invalid(cands, calibration)
     _keep_inside(cands, rect)
@@ -1694,8 +1749,11 @@ def _error_bars(marker_sets: list[tuple[tuple, list[_Unit]]], line_sets: list[tu
     (the ends away from the data point) are, and strokes crossing right on another series' symbol (the
     bars and caps of a zero-length error, in grey or the symbol's colour) are error-bar pieces too.
 
-    Returns (bars as (style key, piece), marker sets without caps, the other loose segments).
+    Returns (bars as (style key, piece), marker sets without caps, the other loose segments, the
+    lengths of the caps found).
     """
+    marker_sets, freed = _free_bar_crosses(marker_sets)
+    loose_all = loose_all + freed
     centers: list[tuple[float, float]] = []
     colors: list[set] = []
     for key, us in marker_sets:
@@ -1738,10 +1796,13 @@ def _error_bars(marker_sets: list[tuple[tuple, list[_Unit]]], line_sets: list[tu
             rest.append((key, p))
     loose_left: list[tuple[tuple, _Piece]] = []
     ends = np.asarray(bar_ends) if bar_ends else np.zeros((0, 2))
+    cap_sizes: list[float] = []
     for key, p in rest:
         c = np.asarray(p.center)
         if not (ends.size and np.min(np.hypot(*(ends - c).T)) < 0.3):   # else: a cap
             loose_left.append((key, p))
+        else:
+            cap_sizes.append(p.size)
     far = np.asarray(far_ends) if far_ends else np.zeros((0, 2))
     symbols = [(u.center, {c for c in key[:2] if c}) for key, us in marker_sets for u in us
                if any(q.closed for q in u.pieces)]
@@ -1753,6 +1814,7 @@ def _error_bars(marker_sets: list[tuple[tuple, list[_Unit]]], line_sets: list[tu
             # "_" symbols (matplotlib draws its caps as markers) on the far ends of bars
             on_ends = sum(1 for u in us if np.min(np.hypot(*(far - np.asarray(u.center)).T)) < 0.3)
             if on_ends >= 0.8 * len(us):
+                cap_sizes += [u.size for u in us]
                 continue
         if strokes and sym_xy.size and bars:
             mine = {c for c in key[:2] if c}
@@ -1765,7 +1827,50 @@ def _error_bars(marker_sets: list[tuple[tuple, list[_Unit]]], line_sets: list[tu
             us = [u for u in us if id(u) not in drop]
         if us:
             kept.append((key, us))
-    return bars, kept, loose_left
+    return bars, kept, loose_left, cap_sizes
+
+
+def _free_bar_crosses(marker_sets: list[tuple[tuple, list[_Unit]]]):
+    """Short x and y error bars that cross on a symbol look like a "+" symbol of their own (two small
+    strokes sharing a centre, caps included). Take such a unit apart again when it is made of
+    axis-parallel strokes only and one of them runs through the centre of a closed symbol drawn in its
+    colour (or the unit is grey or black): its strokes are bars and caps.
+
+    Returns (marker sets without those units, their strokes as loose (style key, piece) pairs).
+    """
+    symbols = [(u.center, {c for c in key[:2] if c}) for key, us in marker_sets for u in us
+               if any(q.closed for q in u.pieces)]
+    if not symbols:
+        return marker_sets, []
+    sym = np.asarray([c for c, _ in symbols])
+    kept, freed = [], []
+    for key, us in marker_sets:
+        mine = {c for c in key[:2] if c}
+        gray = all(_is_gray(c) for c in mine)
+        stay = []
+        for u in us:
+            parallel = all(q.is_segment and min(abs(q.pts[0][0] - q.pts[1][0]), abs(q.pts[0][1] - q.pts[1][1])) < 0.05
+                           for q in u.pieces)
+            through = False
+            if parallel and len(u.pieces) >= 2:
+                for q in u.pieces:
+                    (x0, y0), (x1, y1) = q.pts
+                    if abs(x0 - x1) < 0.05:
+                        on = (np.abs(sym[:, 0] - x0) < 0.3) & (sym[:, 1] >= min(y0, y1) - 0.3) & \
+                             (sym[:, 1] <= max(y0, y1) + 0.3)
+                    else:
+                        on = (np.abs(sym[:, 1] - y0) < 0.3) & (sym[:, 0] >= min(x0, x1) - 0.3) & \
+                             (sym[:, 0] <= max(x0, x1) + 0.3)
+                    if any(gray or mine & symbols[k][1] for k in np.nonzero(on)[0]):
+                        through = True
+                        break
+            if through:
+                freed += [(key, q) for q in u.pieces]
+            else:
+                stay.append(u)
+        if stay:
+            kept.append((key, stay))
+    return kept, freed
 
 
 def image_check(doc, page: int, rect, found: list[Candidate] | None = None) -> str:
@@ -1861,20 +1966,86 @@ def _rgb_dist(a: str, b: str) -> float:
     return max(abs(x - y) for x, y in zip(_rgb(a), _rgb(b)))
 
 
-def _note_error_bars(cands: list[Candidate], bars) -> None:
-    """Note on each series how many of its points carry an error bar: a bar centred on the point
-    (through it) or starting at it (Excel), not one that a curve merely crosses."""
+def _assign_error_bars(cands: list[Candidate], bars, cap_sizes=()) -> None:
+    """Give every error bar to the data point it belongs to, and note the count on each series.
+
+    A bar belongs to a point that lies on it: within 0.3 pt of its line and inside its length. Each bar
+    goes to one point only: a point drawn in the bar's colour before one of another colour (bars of two
+    series can share an x), then the point nearest the bar's middle. The ends kept are the ones away from
+    the point: both for a bar drawn through the point (matplotlib, Origin), the far one for a half that
+    starts at the point (Excel draws the upper and lower half separately; a half of zero length is an
+    error of zero and is kept as such). Vertical bars are y errors, horizontal bars x errors.
+
+    The caps of a bar of (almost) no length lie across the point like a bar of the other direction. A
+    stroke is taken for such a cap when it is centred on the end of a bar of the other direction, is long
+    enough to see (1 pt) and no longer than the figure's other caps (`cap_sizes`, with 30 % to spare);
+    a figure without caps has none. Excel also draws an error of zero as two stubs a fraction of a point
+    long: when no bar of a series is longer than half a point along an axis, that axis has no error bars.
+    """
+    owners: list[tuple[Candidate, int]] = []
+    xy: list[tuple[float, float]] = []
     for c in cands:
-        pts = np.asarray(c.points)
-        if not len(pts):
+        for k, q in enumerate(c.points):
+            owners.append((c, k))
+            xy.append(q)
+    if not xy:
+        return
+    pts = np.asarray(xy, dtype=float)
+    colors = [{col for col in (c.color, c.style.get("stroke"), c.style.get("fill")) if col} for c in cands]
+    color_of = {id(c): cols for c, cols in zip(cands, colors)}
+    segs = [(np.asarray(p.pts[0], dtype=float), np.asarray(p.pts[1], dtype=float)) for _, p in bars]
+    upright = [abs(a[0] - b[0]) <= abs(a[1] - b[1]) for a, b in segs]
+    longest_cap = max(cap_sizes, default=0.0)
+
+    def is_cap(k: int) -> bool:
+        a, b = segs[k]
+        size = float(np.hypot(*(a - b)))
+        if not 1.0 <= size <= 1.3 * longest_cap:
+            return False
+        mid = (a + b) / 2
+        return any(upright[j] != upright[k] and min(float(np.hypot(*(e - mid))) for e in segs[j]) < 0.3
+                   for j in range(len(segs)) if j != k)
+
+    for n, (_, p) in enumerate(bars):
+        if is_cap(n):
             continue
-        with_bar = np.zeros(len(pts), dtype=bool)
-        for _, p in bars:
-            for q in (p.pts[0], p.pts[1], (p.pts[0] + p.pts[1]) / 2):
-                with_bar |= np.hypot(pts[:, 0] - q[0], pts[:, 1] - q[1]) < 0.3
-        n = int(with_bar.sum())
+        a, b = segs[n]
+        vertical = upright[n]
+        along, across = (1, 0) if vertical else (0, 1)
+        lo, hi = min(a[along], b[along]), max(a[along], b[along])
+        on = (np.abs(pts[:, across] - a[across]) < 0.3) & (pts[:, along] >= lo - 0.3) & (pts[:, along] <= hi + 0.3)
+        hits = np.nonzero(on)[0]
+        if not len(hits):
+            continue
+        mid = (a + b) / 2
+        best = min(hits, key=lambda k: (not any(_rgb_dist(p.stroke, col) <= 0.05
+                                                for col in color_of[id(owners[k][0])]) if p.stroke else True,
+                                        float(np.hypot(*(pts[k] - mid)))))
+        c, k = owners[best]
+        q = pts[best]
+        d = [float(np.hypot(*(e - q))) for e in (a, b)]
+        if min(d) < 0.3:    # starts at the point: the other end is the bar's end, however short the bar
+            ends = [b if d[0] <= d[1] else a]
+        else:
+            ends = [a, b]
+        if c.errors[k] is None:
+            c.errors[k] = ErrorBars()
+        target = c.errors[k].y if vertical else c.errors[k].x
+        for e in ends:
+            if len(target) < 2:
+                target.append((float(e[0]), float(e[1])))
+    for c in cands:
+        for axis in ("x", "y"):
+            lengths = [float(np.hypot(e[0] - q[0], e[1] - q[1]))
+                       for q, err in zip(c.points, c.errors) if err for e in getattr(err, axis)]
+            if lengths and max(lengths) < 0.5:   # stubs of an error of zero: nothing to read on this axis
+                for err in c.errors:
+                    if err:
+                        getattr(err, axis).clear()
+        c.errors = [e or None for e in c.errors]
+        n = c.n_errors
         if n:
-            c.notes += f"; error bars found on {n} point{'s' if n != 1 else ''} (not extracted yet)"
+            c.notes += f"; error bars read on {n} point{'s' if n != 1 else ''}"
 
 
 def _drop_invalid(cands: list[Candidate], cal) -> None:
@@ -1882,18 +2053,20 @@ def _drop_invalid(cands: list[Candidate], cal) -> None:
     if cal.problem():
         return
     for c in cands:
-        keep = []
-        for p in c.points:
+        keep, errors = [], []
+        for p, e in zip(c.points, c.errors):
             try:
                 x, y = cal.to_data(*p)
             except (ValueError, OverflowError):
                 continue
             if math.isfinite(x) and math.isfinite(y):
                 keep.append(p)
+                errors.append(e)
         if len(keep) != len(c.points):
             c.notes += f"; {len(c.points) - len(keep)} points with invalid values dropped"
             c.points = keep
             c.filled = [False] * len(keep)
+            c.errors = errors
 
 
 def _clip_segment(a, b, box) -> tuple[tuple[float, float], tuple[float, float]] | None:
@@ -1928,9 +2101,12 @@ def _keep_inside(cands: list[Candidate], rect, tol: float = 1.0) -> None:
         flags = [inside(p) for p in c.points]
         if all(flags):
             continue
+        old = list(c.points)
         n_out = len(flags) - sum(flags)
+        errors = None
         if c.kind == MARKERS or len(c.points) < 2:
             keep = [p for p, ok in zip(c.points, flags) if ok]
+            errors = [e for e, ok in zip(c.errors, flags) if ok]
         else:
             keep = []
             for a, b in zip(c.points, c.points[1:]):
@@ -1944,6 +2120,11 @@ def _keep_inside(cands: list[Candidate], rect, tol: float = 1.0) -> None:
                 keep = []
         c.points = [(float(x), float(y)) for x, y in keep]
         c.filled = [False] * len(c.points)
+        if errors is None:   # a clipped line has new vertices: keep the bars of those that stayed in place
+            had = [(p, e) for p, e in zip(old, c.errors) if e]
+            errors = [next((e for p, e in had if math.hypot(p[0] - q[0], p[1] - q[1]) < 1e-6), None)
+                      for q in c.points]
+        c.errors = errors
         c.notes += f"; {n_out} point{'s' if n_out != 1 else ''} outside the figure box left out"
 
 

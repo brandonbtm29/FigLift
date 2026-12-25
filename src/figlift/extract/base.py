@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from ..core.calibration import Calibration
-from ..core.model import Figure, Point, Series
+from ..core.model import ErrorBars, Figure, Point, Series
 
 VECTOR = "vector"
 RASTER = "raster"
@@ -33,12 +33,23 @@ class Candidate:
     confidence: float = 1.0                    # 0..1, how sure the extractor is this is one data series
     notes: str = ""                            # plain-words remarks shown to the user
     style: dict = field(default_factory=dict)  # raw drawing style (stroke width, dashes, fill, ...)
+    # per point: the ends of its error bars in page coordinates, or None (same length as points)
+    errors: list[ErrorBars | None] = field(default_factory=list)
 
     def __post_init__(self):
         if not self.filled:
             self.filled = [False] * len(self.points)
         if len(self.filled) != len(self.points):
             raise ValueError("filled must have one flag per point")
+        if not self.errors:
+            self.errors = [None] * len(self.points)
+        if len(self.errors) != len(self.points):
+            raise ValueError("errors must have one entry per point")
+
+    @property
+    def n_errors(self) -> int:
+        """How many points carry an error bar."""
+        return sum(1 for e in self.errors if e)
 
     @property
     def n_filled(self) -> int:
@@ -73,5 +84,7 @@ def accept(candidate: Candidate, figure: Figure, name: str | None = None) -> Ser
     s.marker = candidate.marker
     s.method = candidate.method
     s.notes = candidate.notes
-    s.points = [Point(x, y, f) for (x, y), f in zip(candidate.points, candidate.filled)]
+    errors = candidate.errors if len(candidate.errors) == len(candidate.points) else [None] * len(candidate.points)
+    s.points = [Point(x, y, f, ErrorBars(list(e.y), list(e.x)) if e else None)
+                for (x, y), f, e in zip(candidate.points, candidate.filled, errors)]
     return s

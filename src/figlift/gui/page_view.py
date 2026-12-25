@@ -37,7 +37,7 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from PySide6.QtCore import QPoint, QPointF, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QLineF, QPoint, QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -242,6 +242,46 @@ class MarkerItem(QGraphicsItem):
         painter.drawPath(self._path)
 
 
+def paint_error_bars(painter: QPainter, x: float, y: float, err, color: QColor, halo: QColor,
+                     cap_px: float = 3.0) -> None:
+    """Draw a point's error bars as read (page coordinates): a line from the point to each bar end and a
+    short cap across it, so the ends that give the error values can be checked against the figure."""
+    scale = max(painter.worldTransform().m11(), 1e-6)   # device pixels per point
+    cap = cap_px / scale
+    lines = []
+    for ends, (cx, cy) in ((err.y, (cap, 0.0)), (err.x, (0.0, cap))):
+        for ex, ey in ends:
+            lines.append(QLineF(x, y, ex, ey))
+            lines.append(QLineF(ex - cx, ey - cy, ex + cx, ey + cy))
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    for pen in (_cosmetic(halo, 3.2), _cosmetic(color, 1.4)):
+        painter.setPen(pen)
+        painter.drawLines(lines)
+
+
+class ErrorBarItem(QGraphicsItem):
+    """The error bars of one point, drawn over the figure in the series colour. Not clickable."""
+
+    def __init__(self, series: Series, point: Point, dim: bool = False):
+        super().__init__()
+        self.series, self.point, self.dim = series, point, dim
+        self.setZValue(29)   # just under the point markers
+        self.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+        xs = [point.x] + [e[0] for e in point.err.x + point.err.y]
+        ys = [point.y] + [e[1] for e in point.err.x + point.err.y]
+        self._bounds = QRectF(min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys)).adjusted(-6, -6, 6, 6)
+
+    def boundingRect(self):
+        return self._bounds
+
+    def paint(self, painter: QPainter, option, widget=None):
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        color = QColor(self.series.color)
+        color.setAlpha(140 if self.dim else 255)
+        paint_error_bars(painter, self.point.x, self.point.y, self.point.err, color,
+                         QColor(255, 255, 255, 120 if self.dim else 210))
+
+
 class CalMarkerItem(QGraphicsItem):
     """A calibration point (X1, X2, Y1, Y2): crosshair with a label and its value."""
 
@@ -332,6 +372,8 @@ class CandidateItem(QGraphicsItem):
         pts = list(getattr(candidate, "points", []) or [])
         self.points = [QPointF(float(x), float(y)) for x, y in pts]
         self.filled = list(getattr(candidate, "filled", []) or [False] * len(pts))
+        errors = list(getattr(candidate, "errors", []) or [])
+        self.errors = errors if len(errors) == len(pts) else [None] * len(pts)
         self.is_line = getattr(candidate, "kind", "line") != "markers"
         style = getattr(candidate, "style", None) or {}
         try:   # symbol size in points, when the extractor knows it: the ring goes just outside the symbol
@@ -339,7 +381,8 @@ class CandidateItem(QGraphicsItem):
         except (TypeError, ValueError):
             self.symbol_pt = 0.0
         self.setZValue(29 if state == "highlight" else 28)
-        self._bounds = QPolygonF(self.points).boundingRect() if self.points else QRectF()
+        ends = [QPointF(ex, ey) for e in self.errors if e for ex, ey in e.x + e.y]
+        self._bounds = QPolygonF(self.points + ends).boundingRect() if self.points else QRectF()
         self._margin = 1.0
         self.set_zoom(zoom)
         self.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
@@ -364,6 +407,9 @@ class CandidateItem(QGraphicsItem):
         color.setAlpha(alpha)
         halo = QColor(255, 255, 255, min(alpha, 200))
         wide = self.state == "highlight"
+        for q, e in zip(self.points, self.errors):   # the error bars read with the points
+            if e:
+                paint_error_bars(painter, q.x(), q.y(), e, color, halo)
         if self.is_line:
             path = QPainterPath(self.points[0])
             for q in self.points[1:]:
@@ -484,10 +530,11 @@ class FigureItems:
     cal: dict[str, CalMarkerItem] = field(default_factory=dict)
     points: dict[int, MarkerItem] = field(default_factory=dict)   # id(Point) -> item
     overlay: list[QGraphicsItem] = field(default_factory=list)
+    bars: list[QGraphicsItem] = field(default_factory=list)       # error bars of points that have them
 
     def all(self) -> list[QGraphicsItem]:
         items: list[QGraphicsItem] = [self.box, *self.handles, *self.cal.values(), *self.points.values(),
-                                      *self.overlay]
+                                      *self.overlay, *self.bars]
         if self.label is not None:
             items.append(self.label)
         return items
@@ -1680,6 +1727,10 @@ class PageView(QGraphicsView):
                 m = MarkerItem(s, p, dim=not selected)
                 scene.addItem(m)
                 items.points[id(p)] = m
+                if p.err:
+                    bar = ErrorBarItem(s, p, dim=not selected)
+                    scene.addItem(bar)
+                    items.bars.append(bar)
         self._items[fig.id] = items
 
     # ------------------------------------------------------------------ preview of automatic results

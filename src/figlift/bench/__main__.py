@@ -4,6 +4,7 @@
     python -m figlift.bench score OUT [--noise 0.1]
     python -m figlift.bench score-auto OUT [--method vector|raster] [--calibration true|auto]
     python -m figlift.bench crossings generate|report OUT    (crossing-line cases, Phase 2)
+    python -m figlift.bench errorbars generate|score OUT     (error-bar cases and their error values)
 
 ``generate`` writes the synthetic cases; ``score`` runs the simulated manual (Phase 1) user over them and
 writes ``report.md`` and ``report.csv`` into OUT. A top-level CLI can delegate here with ``main(argv)``.
@@ -40,6 +41,10 @@ def main(argv: list[str] | None = None) -> int:
         from .crossings import main as crossings_main
 
         return crossings_main(argv[1:])
+    if argv[:1] == ["errorbars"]:  # error-bar cases and the scoring of error values
+        from .errorbars import main as errorbars_main
+
+        return errorbars_main(argv[1:])
     args = build_parser().parse_args(argv)
     if args.command == "generate":
         from .synth import generate

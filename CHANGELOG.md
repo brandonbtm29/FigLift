@@ -8,6 +8,52 @@ Versions follow [semantic versioning](https://semver.org): **MAJOR.MINOR.PATCH**
 
 Each release is tagged `vX.Y.Z` on GitHub; the app's **Update** button only sees those tags.
 
+## Unreleased
+
+Error bars: FigLift now keeps the error bars drawn in a figure and exports their values. Not released yet
+(no version number or tag until Brandon says so).
+
+### Added
+- **Error bars are read from vector figures.** *Find series* gives every point the error bars drawn on it:
+  y bars, x bars or both, equal or unequal sides, with or without caps, bars drawn through the symbol
+  (matplotlib, Origin) or as two halves from its centre (Excel), and bars drawn on one side only. The note on
+  a found series says "error bars read on N points" where it used to say "not extracted yet".
+- **You can check them on the figure.** A found series and an accepted one both show their bars over the
+  figure, in the series colour, with a small cap at each end that was read.
+- **Excel and CSV get error columns**, right after a series' x and y columns: one `±` column when both sides
+  of every bar are equal, otherwise a `−` and a `+` column. The values are lengths in the axis's units. A cell
+  is empty where the figure shows no bar. The Excel chart draws the y bars from those columns (the x bars for
+  a series that has only x bars), and the Metadata sheet counts the points with error bars.
+- **Log axes come out right.** A bar is stored by where its ends are on the page, like every point, and its
+  value is worked out through the calibration. A plain ±40 on a log axis looks lopsided in the figure and
+  still exports as one `±` column of 40. Re-calibrating a figure updates the error values too.
+- **Benchmark for error bars:** `figlift-cli bench errorbars generate OUT` writes 12 synthetic figures with
+  error bars and their true values; `figlift-cli bench errorbars score OUT [--method vector|raster]` scores
+  the error values an extractor reads.
+
+### Changed
+- **Project files:** a project with error bars is saved as file format 2. FigLift 0.4.4 and older refuse to
+  open such a file and ask for an update, instead of opening it and losing the bars on the next save. A
+  project without error bars is written exactly as before (format 1), and every older project still opens.
+
+### Fixed
+- **Symbols with a short error bar were thrown away as arrowheads.** When one side of a bar was shorter than
+  its symbol, or a bar was drawn on one side only, the bar ended inside the symbol like an arrow's shaft ends
+  in its head, and both were dropped: the series lost those points, or all of them.
+- **Short crossing x and y error bars were taken for a "+" symbol**, and that point lost its bars.
+
+### How well it works (synthetic benchmark)
+- Error bars, vector figures: 12 of 12 cases, all 294 bar sides exact (and 192 of 192 cases made with eight
+  other random seeds). The 24 standard cases are unchanged: vector 24 of 24, image 14 of 24.
+- Error bars, image figures: none read yet (0 of 294). Every symbol is still found in 10 of the 12 cases.
+
+### Still open
+- Error bars in image figures (most papers) are not read yet.
+- Error bars can't be added, edited or removed by hand yet, and the data table doesn't list them. Moving a
+  point leaves its bar ends where they were read.
+- A bar with one end exactly on its point is read as one-sided: the other side stays empty, not 0.
+- The Excel chart error bars were written to the file format's rules but not opened in Excel itself yet.
+
 ## 0.4.4 - 2026-12-24
 
 FigLift shows its own name and icon.
