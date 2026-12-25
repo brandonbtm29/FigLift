@@ -18,6 +18,10 @@ Error bars: FigLift now keeps the error bars drawn in a figure and exports their
   y bars, x bars or both, equal or unequal sides, with or without caps, bars drawn through the symbol
   (matplotlib, Origin) or as two halves from its centre (Excel), and bars drawn on one side only. The note on
   a found series says "error bars read on N points" where it used to say "not extracted yet".
+- **Error bars are read from image figures too.** The same kinds of bars, in the symbol's colour or in black
+  or grey, also where they run across another series. An end that can't be seen (behind its symbol, or under
+  another series) is left empty, never guessed, and the note on the series says how many: "error bars read
+  on 9 points (2 bar ends hidden or unclear, left empty)".
 - **You can check them on the figure.** A found series and an accepted one both show their bars over the
   figure, in the series colour, with a small cap at each end that was read.
 - **Excel and CSV get error columns**, right after a series' x and y columns: one `±` column when both sides
@@ -27,7 +31,7 @@ Error bars: FigLift now keeps the error bars drawn in a figure and exports their
 - **Log axes come out right.** A bar is stored by where its ends are on the page, like every point, and its
   value is worked out through the calibration. A plain ±40 on a log axis looks lopsided in the figure and
   still exports as one `±` column of 40. Re-calibrating a figure updates the error values too.
-- **Benchmark for error bars:** `figlift-cli bench errorbars generate OUT` writes 12 synthetic figures with
+- **Benchmark for error bars:** `figlift-cli bench errorbars generate OUT` writes 14 synthetic figures with
   error bars and their true values; `figlift-cli bench errorbars score OUT [--method vector|raster]` scores
   the error values an extractor reads.
 
@@ -41,14 +45,22 @@ Error bars: FigLift now keeps the error bars drawn in a figure and exports their
   its symbol, or a bar was drawn on one side only, the bar ended inside the symbol like an arrow's shaft ends
   in its head, and both were dropped: the series lost those points, or all of them.
 - **Short crossing x and y error bars were taken for a "+" symbol**, and that point lost its bars.
+- **Error bars longer than half the plot were taken for grid lines** in vector figures and dropped.
+- **Image figures: long error bars on small symbols moved or split the symbols**, black error bars came out as
+  a series of their own, and a row of black bars could be read as text, which dropped the symbols next to it.
 
 ### How well it works (synthetic benchmark)
-- Error bars, vector figures: 12 of 12 cases, all 294 bar sides exact (and 192 of 192 cases made with eight
-  other random seeds). The 24 standard cases are unchanged: vector 24 of 24, image 14 of 24.
-- Error bars, image figures: none read yet (0 of 294). Every symbol is still found in 10 of the 12 cases.
+- Error bars, vector figures: 14 of 14 cases, all 342 bar sides exact (and 223 of 224 cases made with
+  sixteen other random seeds). The 24 standard cases are unchanged: vector 24 of 24, image 14 of 24.
+- Error bars, image figures: 305 of 342 bar sides within 1 % of the axis range, none wrong and none made up; 9 of
+  14 cases complete. The rest are hidden behind their symbol, under the legend, or barely stick out. On eight
+  random seeds kept apart from the work: 2328 of 2609 read, none wrong, one made up; of the bars that stick out
+  of their symbol by more than 2 points, 99 % were read. No bars were found in the 32 figures without any.
 
 ### Still open
-- Error bars in image figures (most papers) are not read yet.
+- Image figures: a bar shorter than its symbol can't be read. In blurry JPEG figures with coloured symbols
+  the series themselves are often found badly, and their error bars with them: check those on the figure.
+- Image figures: error bars on a curve without symbols, or on the columns of a bar chart, are not read.
 - Error bars can't be added, edited or removed by hand yet, and the data table doesn't list them. Moving a
   point leaves its bar ends where they were read.
 - A bar with one end exactly on its point is read as one-sided: the other side stays empty, not 0.

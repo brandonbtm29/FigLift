@@ -26,8 +26,11 @@ vector figures. So image extraction is core, and vector extraction is the exact,
 ## Error bars (step 0 of the parallel plan, after v0.4.4, unreleased)
 - Done: error bars stored per point as bar-end positions (project format 2 only when a project has them),
   read from vector figures, shown on the figure, exported as `±` or `−`/`+` columns with chart error bars.
-  Benchmark: `figlift-cli bench errorbars generate|score` (12 cases; vector 12/12, 294/294 bar sides exact).
-- Open: reading them from image figures (0/294; the tracer removes bars), editing bars by hand, bars in the
+  Benchmark: `figlift-cli bench errorbars generate|score` (14 cases; vector 14/14, 342/342 bar sides exact;
+  image 9/14, 305/342 within 1 %, none wrong).
+- Done: reading them from image figures (`extract/raster_errors.py`), in the symbol's colour or black/grey.
+- Open: blurry JPEG figures (the coloured series themselves are found badly), bars on curves without symbols and
+  on bar charts, editing bars by hand, bars in the
   data table, a bar with one end exactly on its point (read as one-sided). FigLift's own reading uncertainty
   per value is a separate thing: today it is one resolution figure per axis on the Metadata sheet.
 

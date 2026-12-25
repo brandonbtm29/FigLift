@@ -12,7 +12,7 @@ The answer key gives every point its error values and where the bars end on the 
      "yerr_page": [[x, y], [x, y]],           # page position of the lower-value and higher-value end
      "xerr": [null, null], "xerr_page": [null, null]}
 
-The twelve variants (cycled by case number):
+The fourteen variants (cycled by case number):
 
 ==  ==============  ==================================================================================
 0   y_sym           y bars, symmetric, caps, in the symbol's colour
@@ -27,6 +27,8 @@ The twelve variants (cycled by case number):
 9   small           small errors: some bars are hidden behind their symbol
 10  one_sided       only the upper half of each bar is drawn, starting at the symbol's centre
 11  open_symbols    open symbols (the bar shows through), legend and grid, double-column size
+12  crossing        two line + symbol series close together: the bars of each run across the other's line
+13  mono            everything black: symbols, bars and caps, as in many older papers
 ==  ==============  ==================================================================================
 
 How error values are scored (:func:`score_errors`): each true point is paired with the nearest extracted
@@ -50,7 +52,7 @@ from .score import _nearest_offsets, _normalizer, manual_calibration, score_seri
 from .synth import AXIS_TITLES, COLORS, LINEAR, LOG, NAMES, _draw, _image_pdf, _to_data, _truth, load_truth
 
 VARIANTS = ["y_sym", "y_asym", "line_y", "xy", "log_y", "shared_x", "three_asym", "x_only", "loglog_xy",
-            "small", "one_sided", "open_symbols"]
+            "small", "one_sided", "open_symbols", "crossing", "mono"]
 SYMBOLS = ["o", "s", "^", "D", "v", "h"]   # closed outlines, symmetric about the data point
 VECTOR_GATE_PCT = 0.1    # like the series gates in bench/auto.py
 RASTER_GATE_PCT = 1.0
@@ -67,7 +69,7 @@ def _errorbar_spec(i: int, seed: int) -> dict:
     y_scale = LOG if variant in ("log_y", "loglog_xy") else LINEAR
     lim_x = (1.0, 1000.0) if x_scale == LOG else (0.0, float(rng.choice([1, 10, 50, 100])))
     lim_y = (0.1, 1000.0) if y_scale == LOG else (0.0, float(rng.choice([1, 5, 20, 100])))
-    n_series = {"shared_x": 2, "three_asym": 3, "open_symbols": 2}.get(variant, 1)
+    n_series = {"shared_x": 2, "three_asym": 3, "open_symbols": 2, "crossing": 2}.get(variant, 1)
     n_pts = int(rng.integers(6, 11))
     has_x = variant in ("xy", "x_only", "loglog_xy")
     has_y = variant != "x_only"
@@ -76,7 +78,7 @@ def _errorbar_spec(i: int, seed: int) -> dict:
     names = [NAMES[k] for k in rng.permutation(len(NAMES))]
     symbols = [SYMBOLS[k] for k in rng.permutation(len(SYMBOLS))]
     spec = {
-        "kind": "line+markers" if variant in ("line_y", "three_asym") else "scatter", "hard": variant,
+        "kind": "line+markers" if variant in ("line_y", "three_asym", "crossing") else "scatter", "hard": variant,
         "x_scale": x_scale, "y_scale": y_scale,
         "column": "double" if variant == "open_symbols" else "single",
         "size_in": (5.0, 3.6) if variant == "open_symbols" else (3.5, 2.8),
@@ -97,11 +99,15 @@ def _errorbar_spec(i: int, seed: int) -> dict:
         v = 0.25 + 0.5 * (0.5 + 0.5 * np.sin(2 * math.pi * (rng.uniform(0.4, 0.9) * u + rng.uniform(0, 1))))
         if n_series > 1:   # keep the series apart so their bars don't run into each other's symbols
             v = 0.12 + (s + 0.5 + 0.35 * (v - 0.5)) * 0.76 / n_series
-        room = 0.3 / n_series
+        if variant == "crossing":   # close together, the second between the points of the first
+            u = base_u + 0.4 * s * float(np.min(np.diff(base_u)))
+            v = 0.42 + 0.12 * s + 0.08 * np.sin(2 * math.pi * (0.7 * u + 0.1))
+        room = 0.6 if variant == "crossing" else 0.3 / n_series
         small = variant == "small"
         lo_len, hi_len = (0.002, 0.03) if small else (0.25 * room, 0.5 * room)
         ym = rng.uniform(lo_len, hi_len, n_pts)
-        yp = ym.copy() if variant in ("y_sym", "line_y", "xy", "shared_x", "small", "open_symbols") else \
+        yp = ym.copy() if variant in ("y_sym", "line_y", "xy", "shared_x", "small", "open_symbols",
+                                         "crossing", "mono") else \
             rng.uniform(lo_len, hi_len, n_pts)
         x = _to_data(u, lim_x, x_scale)
         y = _to_data(v, lim_y, y_scale)
@@ -118,13 +124,13 @@ def _errorbar_spec(i: int, seed: int) -> dict:
             xm = rng.uniform(0.4 * gap, gap, n_pts)
             x_lo, x_hi = _to_data(u - xm, lim_x, x_scale), _to_data(u + xm, lim_x, x_scale)
         series.append({
-            "name": names[s], "color": cols[s], "marker": symbols[s],
+            "name": names[s], "color": "#000000" if variant == "mono" else cols[s], "marker": symbols[s],
             "marker_size": 4.0 if small else float(rng.choice([4.0, 5.0, 6.0])),
             "marker_filled": variant != "open_symbols",
             "linestyle": "-" if spec["kind"] == "line+markers" else "none",
             "linewidth": 1.0 if spec["kind"] == "line+markers" else 0.0,
             "x": x, "y": y,
-            "ecolor": {"y_asym": "#000000", "xy": "#7f7f7f", "x_only": "#000000"}.get(variant, cols[s]),
+            "ecolor": {"y_asym": "#000000", "xy": "#7f7f7f", "x_only": "#000000", "mono": "#000000"}.get(variant, cols[s]),
             "y_lo": None if (not has_y or variant == "one_sided") else y_lo, "y_hi": y_hi if has_y else None,
             "x_lo": x_lo if has_x else None, "x_hi": x_hi if has_x else None,
         })
@@ -201,7 +207,7 @@ def generate_errorbar_case(out_dir: str | Path, i: int, seed: int = 0) -> Path:
     return case_dir
 
 
-def generate_errorbars(out_dir: str | Path, n: int = 12, seed: int = 0) -> list[Path]:
+def generate_errorbars(out_dir: str | Path, n: int = 14, seed: int = 0) -> list[Path]:
     """Generate `n` error-bar cases in `out_dir` (deterministic for a given `seed`)."""
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -418,7 +424,7 @@ def run_errorbars(out_dir: str | Path, method: str = "vector", gate_pct: float |
 
 
 def main(argv: list[str] | None = None) -> int:
-    """``python -m figlift.bench.errorbars generate OUT [-n 12] [--seed 0]`` or ``... score OUT [--method]``."""
+    """``python -m figlift.bench.errorbars generate OUT [-n 14] [--seed 0]`` or ``... score OUT [--method]``."""
     import argparse
     import sys
 
@@ -427,7 +433,7 @@ def main(argv: list[str] | None = None) -> int:
     sub = p.add_subparsers(dest="command", required=True)
     g = sub.add_parser("generate", help="write the error-bar cases")
     g.add_argument("out")
-    g.add_argument("-n", type=int, default=12)
+    g.add_argument("-n", type=int, default=14)
     g.add_argument("--seed", type=int, default=0)
     s = sub.add_parser("score", help="score the error values an extractor reads")
     s.add_argument("out")
