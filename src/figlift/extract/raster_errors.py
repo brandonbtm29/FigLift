@@ -26,6 +26,8 @@ MIN_ALPHA = 0.3          # coverage that can be part of a (thin, blurred) stroke
 STUB_PT = 1.5            # an uncapped stroke in the symbol's colour shorter than this may be the symbol's tip
 MAX_CAP_PT = 2.2         # a wide stretch taller than this is a symbol or a line, not a cap
 MAX_COVER_PT = 14.0      # longest stretch of a bar that may be hidden under other inks
+MAX_OUTLINE_PT = 1.8     # thickest outline drawn round a symbol in another ink
+MAX_GAP_PT = 5.0         # longest gap between two dashes of a line
 SIDES = (("y", -1), ("y", 1), ("x", -1), ("x", 1))
 
 
@@ -77,6 +79,50 @@ def _run(line: np.ndarray, c: int) -> tuple[int, int]:
     off = np.nonzero(~line[c + 1:])[0]
     b = c + int(off[0]) if off.size else len(line) - 1
     return a, b
+
+
+def outline_width(ink: Ink, symbol: np.ndarray, xs, ys, size: tuple[float, float], scale: float) -> float:
+    """Thickness in pixels of the outline drawn round the symbols in this ink; 0 if they have none.
+
+    Looks outward from every symbol's centre in the slanting directions: an outline is there too, a bar and
+    its cap only straight up, down, left and right."""
+    h, w = symbol.shape
+    ang = np.arange(0.0, 360.0, 5.0) + 2.5
+    ang = np.deg2rad(ang[np.abs(ang % 90 - 45) < 20])
+    r = np.arange(0.0, 0.8 * max(size) + (MAX_OUTLINE_PT + 1) * scale, 0.5)
+    n_ring, thick = [], []
+    for x, y in zip(xs, ys):
+        c = np.clip(np.rint(x + np.outer(np.cos(ang), r)).astype(int), 0, w - 1)
+        q = np.clip(np.rint(y + np.outer(np.sin(ang), r)).astype(int), 0, h - 1)
+        fill, dark = symbol[q, c], ink.alpha[q, c] >= MIN_ALPHA
+        n = 0
+        for f, d in zip(fill, dark):
+            out = np.nonzero(~f)[0]
+            if not f[0] or out.size == 0:
+                continue
+            near = d[out[0]:out[0] + int(1.5 * scale)]       # up to 3/4 pt of blended edge may come first
+            if near.any():
+                n += 1
+                a = out[0] + int(np.argmax(near))
+                stop = np.nonzero(~d[a:])[0]
+                thick.append(0.5 * (int(stop[0]) if stop.size else len(r)))
+        n_ring.append(n / len(ang))
+    if not n_ring or np.median(n_ring) < 0.6:
+        return 0.0
+    return float(min(np.median(thick), MAX_OUTLINE_PT * scale))
+
+
+def _grown(m: np.ndarray, n: int) -> np.ndarray:
+    """The mask grown by n pixels on every side."""
+    out = m
+    for axis in (0, 1):
+        src, out = out, out.copy()
+        for k in range(1, n + 1):
+            lo, hi = [slice(None)] * 2, [slice(None)] * 2
+            lo[axis], hi[axis] = slice(None, -k), slice(k, None)
+            out[tuple(hi)] |= src[tuple(lo)]
+            out[tuple(lo)] |= src[tuple(hi)]
+    return out
 
 
 def _walk(alpha: np.ndarray, other: np.ndarray, symbol: np.ndarray, cx: float, cy: float, sw: float, sh: float,
@@ -211,6 +257,8 @@ def _follow(a: np.ndarray, ink: np.ndarray, cov: np.ndarray, edge: np.ndarray, k
     near = int(round(1.25 * scale))
     if b0 < b1 and ink[b0:b1, max(0, int(round(c)) - near):int(round(c)) + near + 1].any(axis=1).sum() >= 2:
         return Side(unclear=False)
+    if not last_cap and _goes_on(ink, end_row, c, thin, scale):
+        return Side()
     full = max(float(np.median(peaks)), MIN_ALPHA)
     if last_cap:
         # the cap's centre line, from the columns beside the bar's own stroke
@@ -242,6 +290,23 @@ def _follow(a: np.ndarray, ink: np.ndarray, cov: np.ndarray, edge: np.ndarray, k
     weak = n_thin < (STUB_PT if own else 0.5 * STUB_PT) * scale
     return Side((c + c0, pos + r0), False, pos + off0, weak=weak, reach=pos + off0 if weak else None,
                 centre=None if weak else c + c0)
+
+
+def _goes_on(ink: np.ndarray, end_row: int, c: float, thin: float, scale: float) -> bool:
+    """Is the stroke that ends at `end_row` a dash, with the next dash of the line after a gap?"""
+    seen = 0
+    for k in range(end_row + 2, min(len(ink), end_row + 2 + int(round((MAX_GAP_PT + 1.0) * scale)))):
+        half = (0.6 + 0.35 * (k - end_row) / scale) * scale          # the line may slope or bend
+        lo, hi = max(0, int(round(c - half))), min(ink.shape[1], int(round(c + half)) + 1)
+        near = np.nonzero(ink[k, lo:hi])[0]
+        if near.size:
+            p, q = _run(ink[k], lo + int(near[np.argmin(np.abs(near + lo - c))]))
+            seen = seen + 1 if q - p + 1 <= thin else 0
+            if seen >= 0.75 * scale:
+                return True
+        else:
+            seen = 0
+    return False
 
 
 def _flat_end(a: np.ndarray, k0: int, mid: float, off0: float, r0: int, c0: int, full_w: float) -> Side:
@@ -341,7 +406,37 @@ def _settle(found: list[dict], size: tuple[float, float], scale: float) -> float
                         x, y = r.end
                         r.end = (x, y - sign * d) if axis == "y" else (x - sign * d, y)
                         r.dist, r.cap = r.dist - d, cap
+        ends = [f[k] for f in found for k in keys if f[k].end]
+        if ends and _is_rim(np.array([r.dist for r in ends]) - half, float(np.mean([r.capped for r in ends])), scale):
+            for f in found:
+                for k in keys:
+                    f[k] = Side(reach=f[k].reach, own=f[k].own)
     return reach
+
+
+def _is_rim(out: np.ndarray, capped: float, scale: float) -> bool:
+    """Are the "bars" of a series only the blurred rim of its symbols? `out` is how far they stick out of the
+    symbol, `capped` the share with a cap.
+
+    Without caps, short ones all of the same length (an outline, JPEG noise) can't be told from a rim, and
+    neither can a couple of short ones on a series where the other symbols have none."""
+    med = float(np.median(out)) / scale
+    if capped >= 0.6:
+        return False
+    if len(out) < 3:
+        return med < 5.0
+    spread = float(np.quantile(out, 0.9) - np.quantile(out, 0.1)) / scale
+    return med < 1.2 or (med < 3.0 and spread < 1.1)
+
+
+def _drop_shared(found: list[dict], scale: float) -> None:
+    """Leave out, in place, ends that several symbols claim: a bar belongs to one point, so at least one of
+    them is a piece of a symbol, and which one can't be told."""
+    for side in SIDES:
+        at = [(f, *f[side].end) for f in found if f[side].end]
+        for f, x, y in at:
+            if any(g is not f and abs(x - u) <= 0.5 * scale and abs(y - v) <= 0.5 * scale for g, u, v in at):
+                f[side] = Side(own=f[side].own, unclear=True)
 
 
 def _n_missing(found: list[dict]) -> int:
@@ -358,18 +453,32 @@ def _n_missing(found: list[dict]) -> int:
     return n
 
 
-def find_bars(xs, ys, size: tuple[float, float], symbol: np.ndarray, inks: list[Ink], scale: float) -> Bars:
-    """The error bars on the symbols centred at (xs, ys), `size` pixels wide and high.
+def find_bars(xs, ys, box: tuple[float, float], fill: np.ndarray, inks: list[Ink], scale: float,
+              outlines: list[float] | None = None) -> Bars:
+    """The error bars on the symbols centred at (xs, ys), `box` pixels wide and high.
 
-    `symbol` marks the pixels of the symbols' colour (holes filled), `inks` the inks bars may be drawn in;
-    the ink that gives the most bar ends is used for the whole series. `scale` is pixels per point.
+    `fill` marks the pixels of the symbols' colour (holes filled), `inks` the inks bars may be drawn in;
+    the ink that gives the most bar ends is used for the whole series. `scale` is pixels per point and
+    `outlines` the width of the symbols' outline in each ink (:func:`outline_width`, 0 = none).
+
+    Fill and outline together are the symbol, so a bar has to leave the outline, not the fill.
     """
     best = Bars([{} for _ in xs])
     best_n = 0
     for i, ink in enumerate(inks):
+        size, symbol = box, fill
+        t = max(outlines or [0.0])
+        if t and not ink.own:
+            size = (box[0] + 2 * t, box[1] + 2 * t)
+            symbol = _grown(fill, 2)                     # the blend of fill and outline is neither ink
+            if not outlines[i]:                          # an outline in yet another ink
+                rim = np.logical_or.reduce([k.alpha >= MIN_ALPHA for k, o in zip(inks, outlines) if o])
+                symbol = symbol | (_grown(fill, int(round(2.3 * t)) + 2) & _grown(rim, 2))
+            ink = Ink(ink.alpha, ink.other, own=True)
         found = [{s: _walk_side(ink, symbol, float(x), float(y), *size, scale, s) for s in SIDES}
                  for x, y in zip(xs, ys)]
         reach = _settle(found, size, scale)
+        _drop_shared(found, scale)
         n = sum(1 for f in found for r in f.values() if r.end)
         if n > best_n:
             best = Bars([{s: r for s, r in f.items() if r.end} for f in found], i, _n_missing(found), reach)

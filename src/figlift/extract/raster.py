@@ -45,7 +45,7 @@ from ..core.model import ErrorBars
 from ..pdf.document import PdfDocument
 from . import crossings as cx
 from .base import LINE, MARKERS, RASTER, Candidate
-from .raster_errors import Bars, Ink, bar_pixels, find_bars
+from .raster_errors import Bars, Ink, bar_pixels, find_bars, outline_width
 
 DEFAULT_SCALE = 4.0          # render resolution, pixels per point
 AUTO = "auto"
@@ -1325,6 +1325,35 @@ def _markers_on_line(m: np.ndarray, thickness: float) -> np.ndarray | None:
 
 
 # ---------------------------------------------------------------------- polyline output
+def _markers_among_dashes(m: np.ndarray, scale: float) -> np.ndarray | None:
+    """Markers of a series whose ink is mostly in thin pieces: the dashes of a fit line, bars and caps.
+
+    What survives an opening wider than a stroke has to be at least three blobs of one size, and the thin
+    pieces have to be many too (a few slivers are symbols hidden under another series)."""
+    h, w = m.shape
+    filled = _fill_holes(m, (0.06 * min(h, w)) ** 2)
+    comps = cx.pixel_components(filled)
+    if comps.n == 0:
+        return None
+    elong = _moments(comps)[2]
+    for r in range(max(1, int(round(0.4 * scale))), int(round(1.0 * scale)) + 1):
+        blobs = _dilate(_erode(filled, r), r)
+        core = cx.pixel_components(blobs)
+        if core.n < 3:
+            return None
+        size = np.maximum(core.x1 - core.x0 + 1, core.y1 - core.y0 + 1).astype(float)
+        med = float(np.median(size))
+        same = (size >= 0.6 * med) & (size <= 1.6 * med)
+        if med < 3 * r or same.sum() < 3 or same.mean() < 0.75:
+            continue
+        # straight strokes and dots: an "x" or a "+" is thin too, but a symbol
+        stroke = (elong >= 2.0) | (np.maximum(comps.x1 - comps.x0, comps.y1 - comps.y0) + 1 < 0.5 * med)
+        thin = sum(1 for i in np.nonzero(stroke & (comps.area >= (0.5 * scale) ** 2))[0]
+                   if not blobs[comps.pixels(i)[1], comps.pixels(i)[0]].any())
+        return blobs & filled if thin >= max(5, 0.5 * core.n) else None
+    return None
+
+
 def _dist_to_polyline(p: np.ndarray, line: np.ndarray) -> np.ndarray:
     """Distance from each point of p (n x 2) to the polyline `line` (m x 2, in order)."""
     a, b = line[:-1], line[1:]
@@ -1747,6 +1776,34 @@ def _bar_inks(sc: _Scene, cm: _ColorMask) -> list[Ink]:
     return inks
 
 
+def _center_on_fill(symbol: np.ndarray, res: _Markers) -> None:
+    """Centre outlined symbols on their whole fill, in place.
+
+    Looking for thin strokes takes the tips off triangles and diamonds; a fill inside an outline of
+    another colour has no strokes attached. Symbols that touch or hide each other are left alone."""
+    comps = cx.pixel_components(symbol)
+    label = np.full(symbol.shape, -1)
+    for i in range(comps.n):
+        x, y = comps.pixels(i)
+        label[y, x] = i
+    h, w = symbol.shape
+    at = [int(label[min(max(int(round(y)), 0), h - 1), min(max(int(round(x)), 0), w - 1)])
+          for x, y in zip(res.xs, res.ys)]
+    alone = [k for k, i in enumerate(at) if i >= 0 and at.count(i) == 1]
+    if not alone:
+        return
+    size = np.array([(comps.x1[at[k]] - comps.x0[at[k]] + 1, comps.y1[at[k]] - comps.y0[at[k]] + 1) for k in alone],
+                    dtype=float)
+    med = np.median(size, axis=0)
+    if np.any(med > 1.5 * np.asarray(res.box)):
+        return
+    for k, sz in zip(alone, size):
+        if np.all(np.abs(sz - med) <= 0.06 * med + 1):
+            i = at[k]
+            res.xs[k], res.ys[k] = 0.5 * float(comps.x0[i] + comps.x1[i]), 0.5 * float(comps.y0[i] + comps.y1[i])
+    res.box = (float(med[0]), float(med[1]))
+
+
 def _markers_and_bars(sc: _Scene, cm: _ColorMask, mm: np.ndarray, res: _Markers, seed_px, **how
                       ) -> tuple[_Markers, Bars]:
     """The error bars on the symbols of one series, and the symbols once more without them.
@@ -1758,7 +1815,10 @@ def _markers_and_bars(sc: _Scene, cm: _ColorMask, mm: np.ndarray, res: _Markers,
     symbol = _fill_holes(cm.mask, (0.08 * min(h, w)) ** 2)
     inks = _bar_inks(sc, cm)
     s = sc.img.scale
-    bars = find_bars(res.xs, res.ys, res.box, symbol, inks, s)
+    outlines = [0.0 if ink.own else outline_width(ink, symbol, res.xs, res.ys, res.box, s) for ink in inks]
+    if any(outlines):
+        _center_on_fill(symbol, res)
+    bars = find_bars(res.xs, res.ys, res.box, symbol, inks, s, outlines)
     if not bars.n_points:
         return res, bars
     if not inks[bars.ink].own:
@@ -1773,7 +1833,7 @@ def _markers_and_bars(sc: _Scene, cm: _ColorMask, mm: np.ndarray, res: _Markers,
     else:
         again = _extract_markers(mm & ~bar_pixels(bars, res.xs, res.ys, mm.shape, s), cm.ink, seed_px, **how)
         if again is not None and 0.6 * len(res.xs) <= len(again.xs) <= len(res.xs):
-            bars2 = find_bars(again.xs, again.ys, again.box, symbol, inks, s)
+            bars2 = find_bars(again.xs, again.ys, again.box, symbol, inks, s, outlines)
             if bars2.n_ends >= bars.n_ends * len(again.xs) / len(res.xs) - 1:
                 res, bars = again, bars2
     for k, sides in enumerate(bars.sides):
@@ -1845,6 +1905,8 @@ def _trace_color(sc: _Scene, rgb: np.ndarray, kind: str = AUTO, seed=None, toler
                 t_row = cx.stroke_thickness(rows) if rows.n else t_line
                 if t_row < 0.8 * t_line:
                     on_line = _markers_on_line(m, t_row)
+    elif kind == AUTO:
+        on_line = _markers_among_dashes(m, s)
     if k == MARKERS or on_line is not None:
         mm = on_line if on_line is not None else m
         how = {"fill_holes": on_line is None, "min_area": (0.9 * s) ** 2}

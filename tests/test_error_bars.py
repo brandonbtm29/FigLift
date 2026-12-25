@@ -270,7 +270,8 @@ def test_vector_extraction_reads_every_error_bar(err_dir):
     for d in eb.errorbar_case_dirs(err_dir):
         score = eb.score_auto_errors(d, "vector")
         assert score.passes(eb.VECTOR_GATE_PCT), score
-        assert score.n_true > 0 and score.n_found == score.n_true == score.n_extracted
+        assert (score.n_true == 0) == (score.variant in eb.NO_BARS)
+        assert score.n_found == score.n_true == score.n_extracted
 
 
 def test_vector_error_values_match_the_figure(err_dir):
@@ -392,7 +393,8 @@ def raster_series(folder):
 
 
 # variants whose bar ends all stick out of their symbols: every one has to be read
-CLEAR = ["y_sym", "y_asym", "line_y", "log_y", "shared_x", "one_sided", "open_symbols", "crossing", "mono"]
+CLEAR = ["y_sym", "y_asym", "line_y", "log_y", "shared_x", "one_sided", "open_symbols", "crossing", "mono",
+         "outlined", "outlined_y", "fits_plain"]
 
 
 @pytest.mark.parametrize("variant", eb.VARIANTS)
@@ -401,8 +403,18 @@ def test_image_extraction_reads_error_bars_and_makes_none_up(err_dir, variant):
     assert score.n_spurious == 0 and score.n_extracted == score.n_found, score     # none made up, none wrong
     if variant in CLEAR:
         assert score.passes(eb.RASTER_GATE_PCT), score
+    elif variant == "fits_y":     # four series on top of each other: much is hidden, nothing may be made up
+        assert score.recall >= 0.3, score
     elif variant != "small":      # some ends hidden behind the symbol, or under the legend
         assert score.recall >= 0.75, score
+
+
+@pytest.mark.parametrize("variant", ["outlined", "outlined_y", "fits_y", "fits_plain"])
+def test_outlines_and_fit_lines_are_no_error_bars(tmp_path, variant):
+    """The black outline of coloured symbols, and the dashes of a line running through the symbols."""
+    for seed in (1, 2):
+        score = eb.score_auto_errors(eb.generate_errorbar_case(tmp_path, eb.VARIANTS.index(variant), seed), "raster")
+        assert score.n_spurious == 0 and score.recall >= (0.25 if variant == "fits_y" else 0.95), (seed, score)
 
 
 def test_image_note_counts_the_ends_left_empty(err_dir):
