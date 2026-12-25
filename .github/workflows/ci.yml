@@ -50,7 +50,7 @@ jobs:
           figlift-cli bench score-auto bench-out --method vector --calibration auto
           figlift-cli bench score-auto cross-out --method raster
           figlift-cli bench errorbars score err-out --method vector
-          figlift-cli bench errorbars score err-out --method raster || echo "error bars in image figures: not read yet (see report)"
+          figlift-cli bench errorbars score err-out --method raster || echo "error bars in image figures: some ends are hidden behind their symbols (see report)"
           figlift-cli bench score-auto bench-out --method raster || echo "image set: some cases below the gate (see report)"
           cat bench-out/report.md bench-out/report_vector_auto.md cross-out/report_raster_true.md err-out/report_errorbars_vector.md err-out/report_errorbars_raster.md bench-out/report_raster_true.md >> "$GITHUB_STEP_SUMMARY"
 

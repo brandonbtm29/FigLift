@@ -1,5 +1,5 @@
 """Error bars: stored as the page positions of their ends, saved and opened, exported, read from vector
-figures, and scored on the synthetic error-bar cases."""
+and image figures, and scored on the synthetic error-bar cases."""
 
 from __future__ import annotations
 
@@ -270,7 +270,8 @@ def test_vector_extraction_reads_every_error_bar(err_dir):
     for d in eb.errorbar_case_dirs(err_dir):
         score = eb.score_auto_errors(d, "vector")
         assert score.passes(eb.VECTOR_GATE_PCT), score
-        assert score.n_true > 0 and score.n_found == score.n_true == score.n_extracted
+        assert (score.n_true == 0) == (score.variant in eb.NO_BARS)
+        assert score.n_found == score.n_true == score.n_extracted
 
 
 def test_vector_error_values_match_the_figure(err_dir):
@@ -380,3 +381,104 @@ def test_an_arrow_is_still_an_arrow(tmp_path):
     with PdfDocument(tmp_path / "arrow.pdf") as d:
         cands = find_series(d, 0, (0, 0, 300, 220))
     assert [(c.kind, len(c.points)) for c in cands] == [(MARKERS, 8)]
+
+
+# ---------------------------------------------------------------------- image extraction
+def raster_series(folder):
+    from figlift.extract import raster
+
+    with PdfDocument(folder / "figure_image.pdf") as doc:
+        w, h = doc.page_size(0)
+        return raster.find_series(doc, 0, (0, 0, w, h))
+
+
+# variants whose bar ends all stick out of their symbols: every one has to be read
+CLEAR = ["y_sym", "y_asym", "line_y", "log_y", "shared_x", "one_sided", "open_symbols", "crossing", "mono",
+         "outlined", "outlined_y", "fits_plain"]
+
+
+@pytest.mark.parametrize("variant", eb.VARIANTS)
+def test_image_extraction_reads_error_bars_and_makes_none_up(err_dir, variant):
+    score = eb.score_auto_errors(eb.errorbar_case_dirs(err_dir)[eb.VARIANTS.index(variant)], "raster")
+    assert score.n_spurious == 0 and score.n_extracted == score.n_found, score     # none made up, none wrong
+    if variant in CLEAR:
+        assert score.passes(eb.RASTER_GATE_PCT), score
+    elif variant == "fits_y":     # four series on top of each other: much is hidden, nothing may be made up
+        assert score.recall >= 0.3, score
+    elif variant != "small":      # some ends hidden behind the symbol, or under the legend
+        assert score.recall >= 0.75, score
+
+
+@pytest.mark.parametrize("variant", ["outlined", "outlined_y", "fits_y", "fits_plain"])
+def test_outlines_and_fit_lines_are_no_error_bars(tmp_path, variant):
+    """The black outline of coloured symbols, and the dashes of a line running through the symbols."""
+    for seed in (1, 2):
+        score = eb.score_auto_errors(eb.generate_errorbar_case(tmp_path, eb.VARIANTS.index(variant), seed), "raster")
+        assert score.n_spurious == 0 and score.recall >= (0.25 if variant == "fits_y" else 0.95), (seed, score)
+
+
+def test_image_note_counts_the_ends_left_empty(err_dir):
+    cands = raster_series(eb.errorbar_case_dirs(err_dir)[eb.VARIANTS.index("x_only")])
+    assert len(cands) == 1                        # the black bars are no series of their own
+    missing = 2 * len(cands[0].points) - sum(len(e.x) for e in cands[0].errors if e)
+    assert missing > 0 and f"({missing} bar ends hidden or unclear, left empty)" in cands[0].notes
+
+
+def test_image_figures_without_error_bars_get_none(tmp_path):
+    from figlift.bench.synth import generate_case
+
+    for i in (0, 3, 8):                           # "+", "x", open and solid symbols, crowded scatter plots
+        assert not any(c.n_errors for c in raster_series(generate_case(tmp_path, i, seed=0)))
+
+
+def drawn_figure(path, draw):
+    """An image PDF (300 dpi) of a plot frame with whatever `draw(shape)` adds."""
+    import pymupdf
+
+    with pymupdf.open() as src, pymupdf.open() as out:
+        page = src.new_page(width=300, height=250)
+        page.draw_rect((40, 20, 280, 210), color=(0, 0, 0), width=1)
+        draw(page)
+        pix = page.get_pixmap(dpi=300)
+        out.new_page(width=300, height=250).insert_image((0, 0, 300, 250), pixmap=pix)
+        out.save(path)
+
+
+BLUE, RED = (0.12, 0.47, 0.71), (0.84, 0.15, 0.16)
+
+
+def test_image_bar_end_under_another_symbol_is_left_empty(tmp_path):
+    """A bar is followed under another series; when it doesn't come out again its end is unknown."""
+    xs = [70, 110, 150, 190, 230]
+
+    def draw(page):
+        for x in xs:
+            page.draw_line((x, 80), (x, 140), color=BLUE, width=1)
+            page.draw_circle((x, 110), 3, color=BLUE, fill=BLUE)
+        page.draw_circle((110, 130), 3, color=RED, fill=RED)       # the bar runs on below it
+        page.draw_circle((190, 140), 4, color=RED, fill=RED)       # this one covers the bar's end
+        for x in (90, 170, 250):
+            page.draw_circle((x, 170), 4, color=RED, fill=RED)
+
+    drawn_figure(tmp_path / "figure_image.pdf", draw)
+    blue = next(c for c in raster_series(tmp_path) if c.name.startswith("Blue"))
+    assert [round(x) for x, _ in blue.points] == xs
+    ends = [sorted(y for _, y in e.y) for e in blue.errors]
+    for x, e in zip(xs, ends):
+        assert e == pytest.approx([80] if x == 190 else [80, 140], abs=0.4), x
+    assert "1 bar end hidden or unclear" in blue.notes
+
+
+def test_image_connecting_lines_are_not_error_bars(tmp_path):
+    """Steep and level lines from symbol to symbol are no bars."""
+    pts = [(60, 180), (90, 60), (120, 180), (150, 180), (180, 180), (182, 70), (240, 70)]
+
+    def draw(page):
+        for a, b in zip(pts, pts[1:]):
+            page.draw_line(a, b, color=BLUE, width=1)
+        for p in pts:
+            page.draw_circle(p, 3.5, color=BLUE, fill=BLUE)
+
+    drawn_figure(tmp_path / "figure_image.pdf", draw)
+    cands = raster_series(tmp_path)
+    assert cands and not any(c.n_errors for c in cands)

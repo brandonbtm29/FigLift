@@ -80,7 +80,7 @@ def score_manual(case_dir, click_noise_pt: float = 0.1, seed: int = 0) -> CaseSc
 | `extract/raster.py` | Image figures: `render_region`, `dominant_colors`, `color_at`, `trace(doc, page, rect, color, kind="auto", seed=None, ...) -> Candidate | None`, `find_series(doc, page, rect, calibration=None) -> list[Candidate]`. Colour masks, axis/grid removal, column-wise line tracing, marker blobs. |
 | `extract/crossings.py` | Where curves cross or overlap, the hidden stretch is ambiguous. The tracer follows the curve with continuity (predicts the next y from the recent slope), marks columns where the curve can't be told apart (merged runs, covered by another colour), and fills them with a straight line (secant) between the nearest unambiguous points on each side. Those points get `filled=True`. |
 | `bench/crossings.py` | 8 crossing-line cases (`cross_NNN`: different colours, same colour, dashed, thick/thin, shallow and steep angles), same folder format as `synth.py`; `crossing_report` compares errors on filled vs clean points. CLI `figlift-cli bench crossings generate|report OUT`. |
-| `bench/errorbars.py` | 12 error-bar cases (`err_NNN`: y, x and both, unequal sides, log axes, caps or none, bars hidden behind the symbol, one-sided, open symbols), same folder format as `synth.py` plus each point's error values and bar-end page positions in `truth.json`; `score_errors` compares bar lengths in % of the axis range and counts missed and spurious sides. CLI `figlift-cli bench errorbars generate|score OUT [--method vector|raster]`. Gates as for series: vector 0.1 %, image 1 %. |
+| `bench/errorbars.py` | 18 error-bar cases (`err_NNN`: y, x and both, unequal sides, log axes, caps or none, bars hidden behind the symbol, one-sided, open symbols, bars crossing another series, all black, symbols with a black outline with and without bars, overlapping series with dashed fit lines with and without bars), same folder format as `synth.py` plus each point's error values and bar-end page positions in `truth.json`; `score_errors` compares bar lengths in % of the axis range and counts missed and spurious sides. CLI `figlift-cli bench errorbars generate|score OUT [--method vector|raster]`. Gates as for series: vector 0.1 %, image 1 %. |
 | `bench/auto.py` | `score_auto(case_dir, method, calibration)` / `run_auto(...)`, CLI `figlift-cli bench score-auto OUT --method vector|raster [--calibration true|auto]`. Gates: vector 0.1 %, image 1 % of the axis range. |
 
 Notes: `raster.dominant_colors` returns `ColorShare(color, fraction)` with `.is_dark`/`.is_neutral`; `raster.trace` takes `tolerance` as an RGB distance (auto 22–60), `x_step_pt` (default 2 pt, Douglas–Peucker 0.05 pt first) and `bridge="secant"|"smooth"`; steep stretches are traced by rows. Candidate `style` keys: vector `marker_size`; raster `marker_size_pt`, `hollow`, `stroke_pt`, `tolerance`. Vector extraction reads the page through `doc._doc` (characters and drawings).
@@ -113,7 +113,15 @@ and exported in grey italics with a count on the Metadata sheet: they are an int
   `_assign_error_bars` gives each to one data point (same colour first) and keeps the ends away from the
   point; `_free_bar_crosses` takes short crossing x/y bars apart that had been grouped as a "+" symbol;
   `_bar_on_symbol` keeps `_drop_arrows` from taking a bar that ends inside its symbol for an arrow. The
-  image tracer (`extract/raster.py`) still removes error bars and reads none.
+  image tracer reads them with `extract/raster_errors.py`: from every symbol it follows a thin straight stroke
+  outward (in the symbol's colour, or black/grey) to its cap or its end, across other series when the bar
+  comes out again. An end that is hidden or unclear stays empty and is counted in the note. Weak evidence
+  (a stub, a cap touching the symbol) counts only when other symbols of the series have clear bars. An outline
+  in another ink (`outline_width`: ink all round the symbol) is part of the symbol, so a bar has to leave it; a
+  stroke followed by another one after a gap is a dash of a line; short uncapped "bars" of one length are the
+  symbol's blurred rim (`_is_rim`); an end that two symbols claim is left empty. `_markers_among_dashes`
+  (`raster.py`) keeps the dashes, bars and caps of a series from being taken for symbols. The bars
+  are then erased and the symbols located again; black or grey bars of a coloured series are no series.
 - **Export.** `export_xlsx._error_columns(figure, series)`: per axis one `±` column (both sides of every bar
   equal within 2 % or half a point on the page) or a `−` and a `+` column, after the series' x and y. The
   chart series gets custom error bars pointing at those columns (y, else x; openpyxl holds one set per
