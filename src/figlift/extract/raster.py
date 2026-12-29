@@ -25,6 +25,9 @@ Steps
    exactly on the straight line between the nearest clean points before and after it
    (:func:`_fill_on_secant`).
 
+8. **Error bars** (:mod:`figlift.extract.raster_errors`) are looked for on every marker, in its own colour
+   and in black/grey; the bars are then erased and the markers located once more without them.
+
 Numbers come from geometry only. Every candidate is shown over the figure for review before it becomes a
 series (see :func:`figlift.extract.base.accept`).
 """
@@ -38,9 +41,11 @@ from typing import NamedTuple
 import numpy as np
 
 from ..core.calibration import Calibration
+from ..core.model import ErrorBars
 from ..pdf.document import PdfDocument
 from . import crossings as cx
 from .base import LINE, MARKERS, RASTER, Candidate
+from .raster_errors import Bars, Ink, bar_pixels, find_bars, outline_width
 
 DEFAULT_SCALE = 4.0          # render resolution, pixels per point
 AUTO = "auto"
@@ -354,6 +359,8 @@ class _Scene:
     _text: tuple | None = None
     _colors: list | None = None
     notes: list[str] = field(default_factory=list)
+    bars: np.ndarray | None = None               # crop: black/grey error bars read for the coloured series
+    bar_zone: np.ndarray | None = None           # crop: around the symbols that carry them
 
     @property
     def shape(self) -> tuple[int, int]:
@@ -727,6 +734,14 @@ def _find_text(rgb: np.ndarray, bg: np.ndarray, scale: float, dark_max: float = 
     ch = comps.y1 - comps.y0 + 1
     hmax = min(0.1 * h, 14 * scale)
     glyph = (ch >= max(3, 2.5 * scale * 0.5)) & (ch <= hmax) & (cw <= 2.2 * ch + 2) & (comps.area >= 3)
+    # black error bars stick out of coloured symbols; letters stand on paper
+    colored = (mx - mn >= 80) & (_dist(rgb - bg) > INK_DIST)
+    if colored.any():
+        lens = comps.run_y1 - comps.run_y0 + 1
+        beside = _dilate(colored, 2)[
+            np.repeat(comps.run_y0, lens) + np.arange(int(lens.sum())) - np.repeat(np.cumsum(lens) - lens, lens),
+            np.repeat(comps.run_col, lens)]
+        glyph &= np.bincount(np.repeat(comps.run_label, lens), beside, comps.n) < 3
     idx = [int(i) for i in np.nonzero(glyph)[0]]
     idx.sort(key=lambda i: comps.x0[i])
     parent = {i: i for i in idx}
@@ -869,6 +884,8 @@ def _clean_mask(sc: _Scene, cm: _ColorMask) -> tuple[np.ndarray, int]:
     m = cm.mask.copy()
     h, w = m.shape
     if cm.neutral:
+        if sc.bars is not None:           # error bars of the coloured series, not a series of their own
+            m &= ~sc.bars
         text, _ = sc.text
         m &= ~_dilate(text, 1)
         # straight lines across most of the plot (frame remnants, dark grid lines)
@@ -1051,6 +1068,7 @@ class _Markers:
     shape: str
     hollow: bool
     size_px: float
+    box: tuple[float, float] = (0.0, 0.0)      # one symbol's width and height, pixels
     n_split: int = 0
     n_occluded: int = 0
 
@@ -1219,7 +1237,7 @@ def _extract_markers(m: np.ndarray, ink: np.ndarray, seed: tuple[float, float] |
             shape, hollow = _marker_shape(loc & m[sl_], loc)
     order = np.argsort(xs, kind="stable")
     return _Markers([xs[i] for i in order], [ys[i] for i in order], shape, hollow,
-                    float(max(w0, h0)), n_split, n_occ)
+                    float(max(w0, h0)), (w0, h0), n_split, n_occ)
 
 
 def _same_symbol_as_seed(comps: cx.PixelComponents, m: np.ndarray, xs, ys, src, seed):
@@ -1258,15 +1276,24 @@ def _strip_thin(m: np.ndarray, min_area: float) -> np.ndarray:
     sel = base.area >= max(min_area, 4)
     if not sel.any():
         return m
-    floor = max(min_area, 0.25 * float(np.median(base.area[sel])))
+    med = float(np.median(base.area[sel]))
+    floor = max(min_area, 0.25 * med)
     n0 = int((base.area >= floor).sum())
     best = m
     for r in (1, 2, 3):
         op = _dilate(_erode(m, r), r)
         c = cx.pixel_components(op)
         n = int((c.area >= floor).sum())
-        if n < n0 or op.sum() < 0.6 * m.sum():
+        share = float(op.sum()) / float(m.sum())
+        if n < n0 and share >= 0.6:
             break
+        if share < 0.6:
+            # small symbols with long bars: most of the ink is bars. What is left must then be one
+            # compact core of about the same size for every symbol
+            core = c.area[c.area >= max(min_area, 0.1 * med)].astype(float)
+            if len(core) != n0 or share < 0.15 or \
+                    np.mean(np.abs(core / np.median(core) - 1) <= 0.4) < 0.8 or np.median(core) < (2 * r + 3) ** 2:
+                continue
         best = op
     return best
 
@@ -1289,12 +1316,44 @@ def _markers_on_line(m: np.ndarray, thickness: float) -> np.ndarray | None:
     if consistent.sum() < 3 or consistent.sum() < 0.6 * big.sum() or med < 1.25 * thickness or med > 0.15 * min(h, w):
         return None
     blobs = comps.mask_of(big, m.shape) & filled
-    if (filled & ~_dilate(blobs, 1)).sum() < 0.25 * filled.sum():
-        return None                      # nothing joins them: separate symbols or a dotted line
+    joining = float((filled & ~_dilate(blobs, 1)).sum()) / float(filled.sum())
+    if joining < 0.25:                   # nothing joins them (separate symbols, a dotted line), or big
+        pieces = cx.pixel_components(filled)   # symbols that hide most of a line which does join them
+        if joining < 0.1 or (pieces.area >= 0.5 * np.median(comps.area[big])).sum() > 0.5 * big.sum():
+            return None
     return blobs
 
 
 # ---------------------------------------------------------------------- polyline output
+def _markers_among_dashes(m: np.ndarray, scale: float) -> np.ndarray | None:
+    """Markers of a series whose ink is mostly in thin pieces: the dashes of a fit line, bars and caps.
+
+    What survives an opening wider than a stroke has to be at least three blobs of one size, and the thin
+    pieces have to be many too (a few slivers are symbols hidden under another series)."""
+    h, w = m.shape
+    filled = _fill_holes(m, (0.06 * min(h, w)) ** 2)
+    comps = cx.pixel_components(filled)
+    if comps.n == 0:
+        return None
+    elong = _moments(comps)[2]
+    for r in range(max(1, int(round(0.4 * scale))), int(round(1.0 * scale)) + 1):
+        blobs = _dilate(_erode(filled, r), r)
+        core = cx.pixel_components(blobs)
+        if core.n < 3:
+            return None
+        size = np.maximum(core.x1 - core.x0 + 1, core.y1 - core.y0 + 1).astype(float)
+        med = float(np.median(size))
+        same = (size >= 0.6 * med) & (size <= 1.6 * med)
+        if med < 3 * r or same.sum() < 3 or same.mean() < 0.75:
+            continue
+        # straight strokes and dots: an "x" or a "+" is thin too, but a symbol
+        stroke = (elong >= 2.0) | (np.maximum(comps.x1 - comps.x0, comps.y1 - comps.y0) + 1 < 0.5 * med)
+        thin = sum(1 for i in np.nonzero(stroke & (comps.area >= (0.5 * scale) ** 2))[0]
+                   if not blobs[comps.pixels(i)[1], comps.pixels(i)[0]].any())
+        return blobs & filled if thin >= max(5, 0.5 * core.n) else None
+    return None
+
+
 def _dist_to_polyline(p: np.ndarray, line: np.ndarray) -> np.ndarray:
     """Distance from each point of p (n x 2) to the polyline `line` (m x 2, in order)."""
     a, b = line[:-1], line[1:]
@@ -1706,6 +1765,112 @@ def _line_traces(sc: _Scene, cm: _ColorMask, m: np.ndarray, seed_px, bridge: str
     return kept, t
 
 
+def _bar_inks(sc: _Scene, cm: _ColorMask) -> list[Ink]:
+    """The inks error bars may be drawn in: the symbols' colour, and the figure's blacks and greys."""
+    inks = [Ink(cm.alpha, cm.ink)]
+    for cs in sc.colors:
+        rgb = hex_to_rgb(cs.color)
+        if cs.is_neutral and np.linalg.norm(rgb - cm.rgb) > 25:
+            other = _color_mask(sc, rgb, None)
+            inks.append(Ink(other.alpha, other.ink, own=False))
+    return inks
+
+
+def _center_on_fill(symbol: np.ndarray, res: _Markers) -> None:
+    """Centre outlined symbols on their whole fill, in place.
+
+    Looking for thin strokes takes the tips off triangles and diamonds; a fill inside an outline of
+    another colour has no strokes attached. Symbols that touch or hide each other are left alone."""
+    comps = cx.pixel_components(symbol)
+    label = np.full(symbol.shape, -1)
+    for i in range(comps.n):
+        x, y = comps.pixels(i)
+        label[y, x] = i
+    h, w = symbol.shape
+    at = [int(label[min(max(int(round(y)), 0), h - 1), min(max(int(round(x)), 0), w - 1)])
+          for x, y in zip(res.xs, res.ys)]
+    alone = [k for k, i in enumerate(at) if i >= 0 and at.count(i) == 1]
+    if not alone:
+        return
+    size = np.array([(comps.x1[at[k]] - comps.x0[at[k]] + 1, comps.y1[at[k]] - comps.y0[at[k]] + 1) for k in alone],
+                    dtype=float)
+    med = np.median(size, axis=0)
+    if np.any(med > 1.5 * np.asarray(res.box)):
+        return
+    for k, sz in zip(alone, size):
+        if np.all(np.abs(sz - med) <= 0.06 * med + 1):
+            i = at[k]
+            res.xs[k], res.ys[k] = 0.5 * float(comps.x0[i] + comps.x1[i]), 0.5 * float(comps.y0[i] + comps.y1[i])
+    res.box = (float(med[0]), float(med[1]))
+
+
+def _markers_and_bars(sc: _Scene, cm: _ColorMask, mm: np.ndarray, res: _Markers, seed_px, **how
+                      ) -> tuple[_Markers, Bars]:
+    """The error bars on the symbols of one series, and the symbols once more without them.
+
+    Bars and caps in the symbols' colour distort the symbols' outlines, so the bars found first are erased
+    and the symbols located again. A bar runs exactly through its data point, so it also gives the
+    symbol's position across its own direction."""
+    h, w = sc.shape
+    symbol = _fill_holes(cm.mask, (0.08 * min(h, w)) ** 2)
+    inks = _bar_inks(sc, cm)
+    s = sc.img.scale
+    outlines = [0.0 if ink.own else outline_width(ink, symbol, res.xs, res.ys, res.box, s) for ink in inks]
+    if any(outlines):
+        _center_on_fill(symbol, res)
+    bars = find_bars(res.xs, res.ys, res.box, symbol, inks, s, outlines)
+    if not bars.n_points:
+        return res, bars
+    if not inks[bars.ink].own:
+        drawn = bar_pixels(bars, res.xs, res.ys, mm.shape, s, symbols=True)
+        sc.bars = drawn if sc.bars is None else sc.bars | drawn
+        zone = np.zeros(mm.shape, dtype=bool)
+        r = int(round(0.5 * max(res.box) + 3 * s))
+        for x, y, sides in zip(res.xs, res.ys, bars.sides):
+            if sides:
+                zone[max(0, int(y) - r):int(y) + r + 1, max(0, int(x) - r):int(x) + r + 1] = True
+        sc.bar_zone = zone if sc.bar_zone is None else sc.bar_zone | zone
+    else:
+        again = _extract_markers(mm & ~bar_pixels(bars, res.xs, res.ys, mm.shape, s), cm.ink, seed_px, **how)
+        if again is not None and 0.6 * len(res.xs) <= len(again.xs) <= len(res.xs):
+            bars2 = find_bars(again.xs, again.ys, again.box, symbol, inks, s, outlines)
+            if bars2.n_ends >= bars.n_ends * len(again.xs) / len(res.xs) - 1:
+                res, bars = again, bars2
+    for k, sides in enumerate(bars.sides):
+        for axis, pos, size in (("y", res.xs, res.box[0]), ("x", res.ys, res.box[1])):
+            at = [r.centre for (a, _), r in sides.items() if a == axis and r.centre is not None]
+            if at and abs(float(np.mean(at)) - pos[k]) <= 0.25 * size:
+                pos[k] = float(np.mean(at))
+    return res, bars
+
+
+def _bar_remains(sc: _Scene, c: Candidate) -> bool:
+    """Is this black or grey candidate only what is left of the error bars of the coloured series?"""
+    near = _dilate(sc.bars, int(round(1.5 * sc.img.scale))) | sc.bar_zone
+    h, w = sc.shape
+    px = np.array([sc.to_crop(x, y) for x, y in c.points])
+    xi, yi = (np.clip(np.rint(px[:, a]).astype(int), 0, n - 1) for a, n in ((0, w), (1, h)))
+    return bool(near[yi, xi].mean() >= 0.6)
+
+
+def _page_errors(sc: _Scene, bars: Bars) -> tuple[list[ErrorBars | None], str]:
+    """The bars in page coordinates, one entry per symbol, and a note about them."""
+    errors: list[ErrorBars | None] = []
+    for sides in bars.sides:
+        err = ErrorBars()
+        for (axis, _), side in sides.items():
+            px, py = sc.to_page(*side.end)
+            getattr(err, axis).append((float(px), float(py)))
+        errors.append(err or None)
+    n = bars.n_points
+    if not n:
+        return errors, ""
+    note = f"error bars read on {n} point{'s' if n != 1 else ''}"
+    if bars.n_missing:
+        note += f" ({bars.n_missing} bar end{'s' if bars.n_missing != 1 else ''} hidden or unclear, left empty)"
+    return errors, note
+
+
 def _trace_color(sc: _Scene, rgb: np.ndarray, kind: str = AUTO, seed=None, tolerance=None,
                  x_step_pt: float | None = DEFAULT_STEP_PT, bridge: str = cx.SECANT, all_branches: bool = False,
                  simplify_pt: float = SIMPLIFY_PT) -> list[Candidate]:
@@ -1735,11 +1900,20 @@ def _trace_color(sc: _Scene, rgb: np.ndarray, kind: str = AUTO, seed=None, toler
         t_line = cx.stroke_thickness(runs) if runs.n else 1.0
         if kind == AUTO:
             on_line = _markers_on_line(m, t_line)
+            if on_line is None:          # mostly long vertical error bars: their width is across the columns
+                rows = cx.column_runs(m.T, cm.alpha.T, sc.nonbg.T, cm.ink.T)
+                t_row = cx.stroke_thickness(rows) if rows.n else t_line
+                if t_row < 0.8 * t_line:
+                    on_line = _markers_on_line(m, t_row)
+    elif kind == AUTO:
+        on_line = _markers_among_dashes(m, s)
     if k == MARKERS or on_line is not None:
         mm = on_line if on_line is not None else m
-        res = _extract_markers(mm, cm.ink, seed_px, fill_holes=on_line is None, min_area=(0.9 * s) ** 2)
+        how = {"fill_holes": on_line is None, "min_area": (0.9 * s) ** 2}
+        res = _extract_markers(mm, cm.ink, seed_px, **how)
         if res is None or (cm.neutral and len(res.xs) < 3):
             return []
+        res, bars = _markers_and_bars(sc, cm, mm, res, seed_px, **how)
         px, py = sc.to_page(res.xs, res.ys)
         notes = list(notes_common)
         if on_line is not None:
@@ -1748,12 +1922,15 @@ def _trace_color(sc: _Scene, rgb: np.ndarray, kind: str = AUTO, seed=None, toler
             notes.append(f"split {res.n_split} clusters of overlapping markers")
         if res.n_occluded:
             notes.append(f"{res.n_occluded} markers partly hidden (centre from the visible edge)")
+        errors, bar_note = _page_errors(sc, bars)
+        if bar_note:
+            notes.append(bar_note)
         conf = conf_scale * max(0.3, 0.9 - 0.3 * (res.n_split + res.n_occluded) / max(1, len(res.xs)))
         out.append(Candidate(f"{cname.capitalize()} markers", hexc, MARKERS,
                              [(float(a), float(b)) for a, b in zip(px, py)], RASTER, marker=res.shape,
                              confidence=round(conf, 2), notes="; ".join(notes),
                              style={"marker_size_pt": round(res.size_px / s, 2), "hollow": bool(res.hollow),
-                                    "tolerance": round(cm.tol, 1)}))
+                                    "tolerance": round(cm.tol, 1)}, errors=errors))
         if on_line is None or not all_branches:
             return out
         marker_path = np.column_stack([res.xs, res.ys])
@@ -1868,11 +2045,14 @@ def find_series(doc: PdfDocument, page: int, rect, calibration: Calibration | No
     if not _on_page(doc, page, rect):
         return []
     sc = _scene(doc, page, rect, scale, None, calibration)
-    out: list[Candidate] = []
-    for cs in sc.colors[:max_colors]:
-        if cs.fraction < 0.0002:
-            continue
-        out += _trace_color(sc, hex_to_rgb(cs.color), AUTO, None, None, x_step_pt, bridge, all_branches=True)
+    found: dict[int, list[Candidate]] = {}
+    colors = [(i, cs) for i, cs in enumerate(sc.colors[:max_colors]) if cs.fraction >= 0.0002]
+    # coloured series first: black or grey error bars read for them are then no series of their own
+    for i, cs in sorted(colors, key=lambda c: c[1].is_neutral):
+        found[i] = _trace_color(sc, hex_to_rgb(cs.color), AUTO, None, None, x_step_pt, bridge, all_branches=True)
+        if cs.is_neutral and sc.bars is not None:
+            found[i] = [c for c in found[i] if not _bar_remains(sc, c)]
+    out = [c for i in sorted(found) for c in found[i]]
     names: dict[str, int] = {}
     for c in out:
         names[c.name] = names.get(c.name, 0) + 1

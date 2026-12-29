@@ -18,6 +18,11 @@ Error bars: FigLift now keeps the error bars drawn in a figure and exports their
   y bars, x bars or both, equal or unequal sides, with or without caps, bars drawn through the symbol
   (matplotlib, Origin) or as two halves from its centre (Excel), and bars drawn on one side only. The note on
   a found series says "error bars read on N points" where it used to say "not extracted yet".
+- **Error bars are read from image figures too.** The same kinds of bars, in the symbol's colour or in black
+  or grey, also where they run across another series. An end that can't be seen (behind its symbol, or under
+  another series) is left empty, never guessed, and the note on the series says how many: "error bars read
+  on 9 points (2 bar ends hidden or unclear, left empty)". The outline of a coloured symbol and a dashed
+  line through the symbols are not taken for error bars.
 - **You can check them on the figure.** A found series and an accepted one both show their bars over the
   figure, in the series colour, with a small cap at each end that was read.
 - **Excel and CSV get error columns**, right after a series' x and y columns: one `±` column when both sides
@@ -27,8 +32,8 @@ Error bars: FigLift now keeps the error bars drawn in a figure and exports their
 - **Log axes come out right.** A bar is stored by where its ends are on the page, like every point, and its
   value is worked out through the calibration. A plain ±40 on a log axis looks lopsided in the figure and
   still exports as one `±` column of 40. Re-calibrating a figure updates the error values too.
-- **Benchmark for error bars:** `figlift-cli bench errorbars generate OUT` writes 12 synthetic figures with
-  error bars and their true values; `figlift-cli bench errorbars score OUT [--method vector|raster]` scores
+- **Benchmark for error bars:** `figlift-cli bench errorbars generate OUT` writes 18 synthetic figures with
+  error bars and their true values (two have none, to catch made-up bars); `figlift-cli bench errorbars score OUT [--method vector|raster]` scores
   the error values an extractor reads.
 
 ### Changed
@@ -41,14 +46,26 @@ Error bars: FigLift now keeps the error bars drawn in a figure and exports their
   its symbol, or a bar was drawn on one side only, the bar ended inside the symbol like an arrow's shaft ends
   in its head, and both were dropped: the series lost those points, or all of them.
 - **Short crossing x and y error bars were taken for a "+" symbol**, and that point lost its bars.
+- **Error bars longer than half the plot were taken for grid lines** in vector figures and dropped.
+- **Image figures: long error bars on small symbols moved or split the symbols**, black error bars came out as
+  a series of their own, and a row of black bars could be read as text, which dropped the symbols next to it.
+- **Image figures: dashes and caps were taken for symbols.** A series with a dashed fit line in its own colour
+  could come out with several times as many points as it has. Now only the symbols count as points.
 
 ### How well it works (synthetic benchmark)
-- Error bars, vector figures: 12 of 12 cases, all 294 bar sides exact (and 192 of 192 cases made with eight
-  other random seeds). The 24 standard cases are unchanged: vector 24 of 24, image 14 of 24.
-- Error bars, image figures: none read yet (0 of 294). Every symbol is still found in 10 of the 12 cases.
+- Error bars, vector figures: 18 of 18 cases, all 442 bar sides exact (and 286 of 288 cases made
+  with sixteen other random seeds). The 24 standard cases are unchanged: vector 24 of 24, image 14 of 24.
+- Error bars, image figures: 365 of 442 bar sides within 1 % of the axis range, none wrong and none made up; 12
+  of 18 cases complete. The rest are hidden behind their symbol, another series or the legend, or barely stick
+  out. On eight random seeds kept apart from the work (144 figures): 2695 of 3332 read, 3 wrong, 41 made up.
+  Hardest are four series on top of each other, where 2 of 5 ends are read. No bars were found in the 32
+  standard and crossing-line figures, which have none.
 
 ### Still open
-- Error bars in image figures (most papers) are not read yet.
+- Image figures: a bar shorter than its symbol can't be read. In blurry JPEG figures with coloured symbols
+  the series themselves are often found badly, and their error bars with them: check those on the figure.
+  Very short bars without caps, all of one length, are left out: they look the same as a symbol's blurred edge.
+- Image figures: error bars on a curve without symbols, or on the columns of a bar chart, are not read.
 - Error bars can't be added, edited or removed by hand yet, and the data table doesn't list them. Moving a
   point leaves its bar ends where they were read.
 - A bar with one end exactly on its point is read as one-sided: the other side stays empty, not 0.

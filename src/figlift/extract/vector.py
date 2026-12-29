@@ -880,13 +880,14 @@ def _drop_frame_and_grid(pieces: list[_Piece], area) -> None:
                                                < 0.3 * p.size for q in by_shape[p.shape]):
                 continue
             if kind == "h":
-                if hi - lo >= 0.5 * w:
+                # (one that ends inside the plot on both sides may be a long error bar)
+                if hi - lo >= 0.5 * w and (lo <= x0 + 2 or hi >= x1 - 2):
                     p.removed = "axis/grid line"
                 elif hi - lo < 15 and y0 - reach <= const <= y1 + reach and \
                         min(abs(lo - x0), abs(hi - x0), abs(lo - x1), abs(hi - x1)) < reach:
                     p.removed = "tick"
             else:
-                if hi - lo >= 0.5 * h:
+                if hi - lo >= 0.5 * h and (lo <= y0 + 2 or hi >= y1 - 2):
                     p.removed = "axis/grid line"
                 elif hi - lo < 15 and x0 - reach <= const <= x1 + reach and \
                         min(abs(lo - y0), abs(hi - y0), abs(lo - y1), abs(hi - y1)) < reach:
